@@ -25,7 +25,7 @@ func friendly(err error) string {
 	if errors.As(err, &saved) {
 		return "已登记收件，但没有保存原文。可重新打开同一密文。" + friendly(saved.Cause)
 	}
-	if strings.HasPrefix(err.Error(), "已消耗 ") {
+	if strings.HasPrefix(err.Error(), "已消耗 ") || strings.HasPrefix(err.Error(), "请从 Splitpad:") {
 		return err.Error()
 	}
 	switch {
@@ -50,7 +50,9 @@ func friendly(err error) string {
 		{"exchange", "请确认这是对方交给你的配对文件（.spkey）。"},
 		{"envelope", "解密验证失败。请检查文件是否完整、所选密码本和发件人是否正确。"},
 		{"ledger", "收发记录不可用，请保留现状并检查原始文件夹，不要重建旧密码本。"},
-		{"pad", "无法核对密码本。请确认使用完整、新生成且未使用过的材料。"},
+		{"local pad", "无法核对密码本。请检查本地材料文件是否完整。"},
+		{"pad must be", "密码本材料需要为偶数字节，至少 512 字节。请勿使用普通文档或照片。"},
+		{"pad halves", "密码本的两半相同，不能用于双向收发。请使用独立生成的新材料。"},
 		{"writer claim", "这份材料已登记过或无法登记。请勿重置记录，换一份新材料。"},
 		{"fresh material", "请使用没有用过的新材料。"},
 		{"role", "请选用最初配对时的角色。"},

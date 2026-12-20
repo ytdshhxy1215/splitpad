@@ -321,6 +321,11 @@ func TestWindowFirstBookPreservesDraftAndPracticeIsolation(t *testing.T) {
 	if a.value(resultBox) != "" {
 		t.Fatal("stale plaintext after changing ciphertext")
 	}
+	tap(t, a, primary)
+	settle(t, a)
+	if !a.failed || !strings.Contains(a.status, "Splitpad:") {
+		t.Fatalf("lost paste guidance: %s", a.status)
+	}
 }
 
 func TestWindowFileReceiptAndCancelledSave(t *testing.T) {

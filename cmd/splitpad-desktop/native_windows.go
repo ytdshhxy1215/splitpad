@@ -5,7 +5,7 @@ package main
 import (
 	"fmt"
 	"runtime"
-	"strings"
+
 	"sync"
 	"unsafe"
 
@@ -89,7 +89,7 @@ func dpiScale() int {
 	// Keep the fixed-size form within the primary work area on small screens.
 	var rect windows.Rect
 	if ok, _, _ := nativeSystemParametersInfo.Call(0x0030, 0, uintptr(unsafe.Pointer(&rect)), 0); ok != 0 {
-		return max(72, min(int(dpi), (int(rect.Right-rect.Left)-40)*96/820, (int(rect.Bottom-rect.Top)-84)*96/578))
+		return max(72, min(int(dpi), (int(rect.Right-rect.Left)-40)*96/windowW, (int(rect.Bottom-rect.Top)-84)*96/windowH))
 	}
 	return int(dpi)
 }
@@ -157,7 +157,7 @@ func nativeWindowProc(h hwnd, msg uint32, w, l uintptr) uintptr {
 // On success, call showAndRun on this same goroutine. All intervening UI
 // work (including creating the children) stays on the window's owner thread.
 func createWindow(title string, width, height int, handler func(hwnd, uint32, uintptr, uintptr) (uintptr, bool)) (hwnd, error) {
-	const style = 0x00C00000 | 0x00080000 | 0x00020000 // WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+	const style = 0x02000000 | 0x00C00000 | 0x00080000 | 0x00020000 // WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
 	if width <= 0 || height <= 0 || width > 1<<31-1 || height > 1<<31-1 {
 		return 0, fmt.Errorf("invalid client size: %dx%d", width, height)
 	}
@@ -189,10 +189,7 @@ func createWindow(title string, width, height int, handler func(hwnd, uint32, ui
 
 func child(parent hwnd, class, text string, id int, style uint32, x, y, w, h int) (hwnd, error) {
 	var exStyle uint32
-	if strings.EqualFold(class, "EDIT") {
-		exStyle = 0x00000200 // WS_EX_CLIENTEDGE
-	}
-	style |= 0x40000000 | 0x10000000 // WS_CHILD | WS_VISIBLE
+	style |= 0x40000000 // WS_CHILD; page layout reveals only the relevant controls
 	return nativeCreate(parent, class, text, id, style, exStyle, x, y, w, h)
 }
 
@@ -236,6 +233,15 @@ func showAndRun(h hwnd) error {
 			return fmt.Errorf("GetMessageW: %w", err)
 		case 0:
 			return nil // WM_QUIT
+		}
+		// Standard EDIT controls do not implement Select All consistently.
+		if msg.message == 0x100 && msg.wParam == 'A' {
+			state, _, _ := nativeUser32.NewProc("GetKeyState").Call(0x11)
+			id, _, _ := nativeUser32.NewProc("GetDlgCtrlID").Call(uintptr(msg.window))
+			if state&0x8000 != 0 && id >= homeEdit && id < lastEdit {
+				send(msg.window, 0xb1, 0, ^uintptr(0))
+				continue
+			}
 		}
 		if handled, _, _ := nativeIsDialogMessage.Call(uintptr(h), uintptr(unsafe.Pointer(&msg))); handled == 0 {
 			nativeTranslateMessage.Call(uintptr(unsafe.Pointer(&msg)))
@@ -329,23 +335,4 @@ func releaseFont(handle uintptr) {
 	if handle != 0 {
 		nativeDeleteObject.Call(handle)
 	}
-}
-
-// Use the system dialog background and keep the normal system colors when
-// high contrast is requested. No handles obtained here need to be released.
-func accentLabel(dc uintptr) uintptr {
-	const colorFace = 15
-	bg, _, _ := nativeUser32.NewProc("GetSysColor").Call(colorFace)
-	nativeGDI32.NewProc("SetBkColor").Call(dc, bg)
-	var hc struct {
-		Size, Flags uint32
-		Scheme      *uint16
-	}
-	hc.Size = uint32(unsafe.Sizeof(hc))
-	ok, _, _ := nativeSystemParametersInfo.Call(0x42, uintptr(hc.Size), uintptr(unsafe.Pointer(&hc)), 0)
-	if ok != 0 && hc.Flags&1 == 0 && bg&255 > 185 {
-		nativeGDI32.NewProc("SetTextColor").Call(dc, 0x645807) // COLORREF 07 58 64
-	}
-	brush, _, _ := nativeUser32.NewProc("GetSysColorBrush").Call(colorFace)
-	return brush
 }

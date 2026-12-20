@@ -1,328 +1,631 @@
 //go:build windows && (amd64 || arm64)
 
-// Command splitpad-desktop is a local native companion to the Splitpad CLI.
+// Command splitpad-desktop is the offline native Windows companion to Splitpad.
 package main
 
 import (
+	"crypto/rand"
 	"fmt"
+	"path/filepath"
 	"runtime"
 	"strings"
+	"unicode/utf8"
+	"unsafe"
 
 	"github.com/ytdshhxy1215/splitpad/internal/desktop"
 	"github.com/ytdshhxy1215/splitpad/internal/localstate"
+	"github.com/ytdshhxy1215/splitpad/internal/station"
 )
 
 const (
-	workerTimer  = 0x8001
-	tab          = 0x00010000
-	editStyle    = tab | 0x0080 | 0x0004
-	navStart     = 100
-	homeEdit     = 110
-	volumeEdit   = 111
-	chooseHome   = 112
-	inputEdit    = 113
-	chooseInput  = 114
-	outputEdit   = 115
-	chooseOutput = 116
-	opt          = 117
-	roleA        = 118
-	roleB        = 119
-	chooseBundle = 120
-	fpEdit       = 121
-	primary      = 130
-	secondary    = 131
-	reportBox    = 132
-	siteLabel    = 150
-	sourceLabel  = 151
-	sourceHint   = 152
-	targetLabel  = 153
-	detail       = 154
-	targetHint   = 155
-	fpLabel      = 156
-	statusLine   = 157
+	workerTimer = 0x8001
+	tab         = 0x10000
+	navStart    = 100
+	learn       = 0
+	messages    = 1
+	files       = 2
+	books       = 3
+)
+const (
+	modeSend = iota + 120
+	modeReceive
+	bookOpen
+	bookNew
+	bookSwitch
+	bookManage
+	prevVol
+	nextVol
+	bookAdd
+	bookLink
+	bookStatus
+	fingerprint
+	copyFP
+	chooseInput
+	chooseOutput
+	chooseBundle
+	roleA
+	roleB
+	opt
+	primary
+	secondary
+	reset
+	copyResult
+	erase
+	recover
+	back
+	resume
+	chooseParent
+	toFiles
+	toText
+	lastBtn
+)
+const (
+	homeEdit = iota + 200
+	volumeEdit
+	inputEdit
+	outputEdit
+	fpEdit
+	messageBox
+	resultBox
+	nameEdit
+	reportBox
+	lastEdit
+)
+const (
+	plainButton = iota
+	mainButton
+	softButton
+	flatButton
+	navButton
+	chosenButton
+	field
+	multiField
+	resultField
+)
+const (
+	overview = iota
+	newBook
+	binding
+	appendBook
+)
+const (
+	intro = iota
+	exchange
+	compose
+	handoff
+	readCipher
+	complete
 )
 
-type page struct {
-	name, info, input            string
-	first, action, second, other string
-}
+var names = []string{"新手练习", "文字收发", "文件收发", "我的密码本"}
+var people = []string{"小林", "小夏"}
 
-var modes = []page{
-	{"文件加密", "选择原文件和新的密文路径。文件超过 8 MiB 时自动改用 SP02。", "原始文件", "生成密文", "seal", "预览消耗", "plan"},
-	{"文件解密", "只核验不会写入明文或接收记录。解密保存会先检查完整性与接收历史。", "密文信封", "解密保存", "open", "只核验", "verify"},
-	{"站点检查", "查看卷号，或检查所选卷。这里只读本地数据，不能修复账本或验证物理熵。", "", "检查当前卷", "check", "列出分卷", "volumes"},
-	{"新建站点 / 卷", "卷 0 请填尚不存在的目录；追加卷请选已配对站点。禁止复用或重组旧材料。", "新卷材料", "初始化", "init", "", ""},
-	{"绑定对方", "核对角色后，选择对方的机密交换件。另从对方屏幕核对公钥指纹。", "对方交换件", "核对并绑定", "link", "本方指纹", "fingerprint"},
+type control struct {
+	bounds
+	kind  int
+	label string
 }
-
-type completion struct {
-	req    desktop.Request
-	result desktop.Result
-	err    error
+type outcome struct {
+	confirm     string
+	token       [32]byte
+	msg, output string
+	cost        uint64
+	duplicate   bool
+	lesson      *desktop.Tutorial
+	ids         []uint32
+	info        station.Inspection
+	localFP     string
+	role        string
+	pending     bool
+	err         error
+}
+type operation struct {
+	label string
+	work  func([32]byte) outcome
+	apply func(outcome)
 }
 type app struct {
-	window   hwnd
-	registry string
-	controls map[int]hwnd
-	fonts    [3]uintptr
-	current  int
-	busy     bool
-	done     chan completion
-	confirm  func(hwnd, string) bool
+	window                                    hwnd
+	registry                                  string
+	boundRole                                 string
+	pendingPair                               bool
+	copied, dirty, cleanupFailed              bool
+	dpi                                       int
+	fonts                                     [faceCount]uintptr
+	brush                                     map[color]uintptr
+	highContrast                              bool
+	controls                                  map[int]hwnd
+	visible                                   map[int]control
+	scene                                     []func(painter)
+	page, bookPage, step, from                int
+	receive, stream, busy, refreshing, failed bool
+	role                                      string
+	profile                                   station.Profile
+	ids                                       []uint32
+	localFP                                   string
+	lesson                                    *desktop.Tutorial
+	cipher                                    string
+	spent                                     uint64
+	status, public                            string
+	done                                      chan outcome
+	op                                        operation
+	confirm                                   func(hwnd, string) bool
+	copy                                      func(hwnd, string) error
 }
 
 func build(registry string) (*app, error) {
-	a := &app{registry: registry, controls: map[int]hwnd{}, done: make(chan completion, 1), confirm: func(parent hwnd, prompt string) bool {
-		// MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2. Only explicit Yes writes.
-		return dialog(parent, "Splitpad · 确认本次操作", prompt, 4|0x30|0x100) == 6
-	}}
-	dpi := dpiScale()
-	px := func(n int) int { return (n*dpi + 48) / 96 }
-	win, err := createWindow("Splitpad   ·   离线文件工具箱", px(820), px(578), a.handle)
+	a := &app{registry: registry, controls: make(map[int]hwnd), done: make(chan outcome, 1), dpi: dpiScale(), copy: copyPublic,
+		confirm: func(h hwnd, prompt string) bool { return dialog(h, "Splitpad · 请确认", prompt, 4|0x30|0x100) == 6 }}
+	win, err := createWindow("Splitpad    /    双人离线加密工具箱", a.px(windowW), a.px(windowH), a.handle)
 	if err != nil {
 		return nil, err
 	}
 	a.window = win
-	a.fonts = [3]uintptr{font(px(15), false), font(px(25), true), font(px(14), true)}
-	add := func(id int, class, caption string, style uint32, x, y, w, h, face int) {
+	a.makePalette()
+	setup := func(id int, class string, style uint32) {
 		if err != nil {
 			return
 		}
-		var item hwnd
-		item, err = child(win, class, caption, id, style, px(x), px(y), px(w), px(h))
+		var h hwnd
+		h, err = child(win, class, "", id, style, 1, 1, 10, 10)
 		if err != nil {
 			return
 		}
-		a.controls[id] = item
-		send(item, 0x30, a.fonts[face], 1) // WM_SETFONT
+		a.controls[id] = h
+		send(h, 0x30, a.fonts[regularFace], 1)
 		if class == "EDIT" {
-			send(item, 0xd3, 3, 6|(6<<16))
-		} // EM_SETMARGINS
+			// Leave enough room for an over-limit paste to be rejected, not silently shortened.
+			send(h, 0xc5, 2*desktop.MaxTokenChars, 0)
+			send(h, 0xd3, 3, 4|(4<<16))
+		}
 	}
-	add(201, "STATIC", "Splitpad", 0, 26, 16, 156, 39, 1)
-	add(202, "STATIC", "双人离线文件工具箱     /     实验版 · 请勿用于敏感通信", 0, 183, 27, 595, 26, 0)
-	for i, m := range modes {
-		add(navStart+i, "BUTTON", m.name, tab|0x1000|2, 26+i*154, 66, 150, 36, 2)
+	for i := range names {
+		setup(navStart+i, "BUTTON", tab|11)
+	} // native owner-drawn buttons
+	for _, id := range []int{modeSend, modeReceive, bookOpen, bookNew, bookSwitch, bookManage, prevVol, nextVol, chooseParent, roleA, roleB} {
+		setup(id, "BUTTON", tab|11)
 	}
-	add(detail, "STATIC", "", 0, 28, 115, 762, 28, 0)
-	add(siteLabel, "STATIC", "站点目录", 0, 28, 158, 97, 25, 2)
-	add(homeEdit, "EDIT", "", editStyle, 130, 151, 411, 33, 0)
-	add(chooseHome, "BUTTON", "选择目录", tab, 550, 150, 96, 35, 0)
-	add(205, "STATIC", "卷号", 0, 664, 158, 48, 25, 2)
-	add(volumeEdit, "EDIT", "0", editStyle|0x2000, 709, 151, 83, 33, 0)
-	send(a.controls[volumeEdit], 0xc5, 10, 0)
-	add(sourceLabel, "STATIC", "", 0, 28, 212, 100, 24, 2)
-	add(inputEdit, "EDIT", "", editStyle, 130, 205, 526, 33, 0)
-	add(chooseInput, "BUTTON", "选择文件", tab, 666, 204, 126, 35, 0)
-	add(targetLabel, "STATIC", "输出路径", 0, 28, 266, 98, 24, 2)
-	add(outputEdit, "EDIT", "", editStyle, 130, 259, 526, 33, 0)
-	add(chooseOutput, "BUTTON", "另存为…", tab, 666, 258, 126, 35, 0)
-	add(opt, "BUTTON", "小文件也用 SP02  流式格式", tab|3, 130, 304, 320, 30, 0)
-	add(sourceHint, "STATIC", "不更改任何记录。状态正常不代表熵质量已经通过认证。", 0, 130, 214, 615, 29, 0)
-	add(targetHint, "STATIC", "请确认原始卷和交换件仅通过可信的保密渠道传递。", 0, 130, 308, 655, 28, 0)
-	add(roleA, "BUTTON", "角色 A", tab|0x20000|9, 130, 262, 110, 31, 0)
-	add(roleB, "BUTTON", "角色 B", tab|9, 244, 262, 110, 31, 0)
-	add(chooseBundle, "BUTTON", "选择生成包目录…", tab, 373, 258, 188, 35, 0)
-	add(fpLabel, "STATIC", "对方指纹", 0, 28, 266, 98, 24, 2)
-	add(fpEdit, "EDIT", "", editStyle, 130, 259, 662, 33, 0)
-	add(statusLine, "STATIC", "操作结果   /   当前窗口", 0, 28, 374, 339, 27, 2)
-	add(secondary, "BUTTON", "", tab, 497, 356, 139, 41, 0)
-	add(primary, "BUTTON", "", tab|1, 648, 356, 144, 41, 2)
-	add(reportBox, "EDIT", "", tab|0x0004|0x0040|0x0800|0x00200000, 26, 409, 766, 120, 0)
-	add(203, "STATIC", "本地处理    ·    不上传文件    ·    不自动覆盖    ·    不提供前向保密", 0, 28, 543, 757, 26, 0)
+	for id := homeEdit; id < lastEdit; id++ {
+		style := uint32(tab | 4 | 0x80)
+		if id == messageBox || id == resultBox || id == reportBox {
+			style = tab | 4 | 0x40 | 0x1000 | 0x200000
+		}
+		if id == resultBox || id == reportBox {
+			style |= 0x800
+		}
+		setup(id, "EDIT", style)
+	}
+	for id := modeSend; id < lastBtn; id++ {
+		if a.controls[id] == 0 {
+			setup(id, "BUTTON", tab|11)
+		}
+	}
 	if err != nil {
 		destroy(win)
-		runtime.UnlockOSThread()
 		a.freeFonts()
+		runtime.UnlockOSThread()
 		return nil, err
 	}
-	a.selectMode(0)
+	a.layout()
 	return a, nil
 }
-
-func (a *app) freeFonts() {
-	for _, f := range a.fonts {
-		releaseFont(f)
+func (a *app) value(id int) string { return text(a.controls[id]) }
+func (a *app) put(id int, s string) {
+	was := a.refreshing
+	a.refreshing = true
+	setText(a.controls[id], strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\n", "\r\n"))
+	send(a.controls[id], 0xcd, 0, 0) // EM_EMPTYUNDOBUFFER, discard prior drafts
+	a.refreshing = was
+}
+func (a *app) focus(id int) {
+	if _, ok := a.visible[id]; ok {
+		setFocus.Call(uintptr(a.controls[id]))
 	}
 }
-func (a *app) report(s string) { setText(a.controls[reportBox], strings.ReplaceAll(s, "\n", "\r\n")) }
-func (a *app) selectMode(i int) {
-	if i < 0 || i >= len(modes) || a.busy {
-		return
+func (a *app) note(s string, isError bool) { a.status = s; a.failed = isError; a.repaint() }
+func (a *app) layout() {
+	a.refreshing = true
+	defer func() { a.refreshing = false }()
+	old := a.visible
+	a.visible = map[int]control{}
+	a.scene = nil
+	for i, n := range names {
+		a.btn(navStart+i, 15, 132+i*53, 170, 45, n, navButton)
 	}
-	a.current = i
-	m := modes[i]
-	for j := range modes {
-		var checked uintptr
-		if i == j {
-			checked = 1
-		}
-		send(a.controls[navStart+j], 0xf1, checked, 0)
+	switch a.page {
+	case learn:
+		a.lessonView()
+	case messages:
+		a.messageView()
+	case files:
+		a.fileView()
+	case books:
+		a.bookView()
 	}
-	for _, id := range []int{inputEdit, outputEdit, fpEdit} {
-		setText(a.controls[id], "")
-	}
-	for _, id := range []int{opt, roleA, roleB} {
-		send(a.controls[id], 0xf1, 0, 0)
-	}
-	setText(a.controls[detail], m.info)
-	setText(a.controls[sourceLabel], m.input)
-	setText(a.controls[primary], m.first)
-	setText(a.controls[secondary], m.second)
-	show(a.controls[secondary], m.second != "")
-	for _, id := range []int{sourceLabel, inputEdit, chooseInput} {
-		show(a.controls[id], m.input != "")
-	}
-	for _, id := range []int{targetLabel, outputEdit, chooseOutput} {
-		show(a.controls[id], i <= 1)
-	}
-	for _, id := range []int{roleA, roleB, chooseBundle} {
-		show(a.controls[id], i == 3)
-	}
-	for _, id := range []int{fpLabel, fpEdit} {
-		show(a.controls[id], i == 4)
-	}
-	show(a.controls[opt], i == 0)
-	show(a.controls[sourceHint], i == 2)
-	show(a.controls[targetHint], i == 3 || i == 4)
-	h := "选择目录"
-	if i == 3 {
-		h = "选定路径"
-	}
-	setText(a.controls[chooseHome], h)
-	hint := []string{
-		"首次使用：新建站点 / 卷 → 线下交换 → 绑定对方。\n预览不消耗材料。确认加密后将永久消费相应区间。",
-		"选择对方发给你的 .spmsg 文件，不要选择原始密码本或 .spkey。\n“只核验”不判断重放。需要正式接收时，请选择新文件路径并解密保存。",
-		"列出分卷后，在上方填入想检查的本地卷号。\n整套历史快照同时恢复无法被本机识别。不要删除账本或重置游标。",
-		"新建主卷：卷号填 0，选定一个新目录名，再选择新材料和角色。\n追加新卷：先填新的卷号，再选已有站点。每个方向只能有一个发送端。",
-		"只接受面对面核验过的对方指纹。对方的交换件含秘密，不能公开。\n请选择与初始化相同的站点目录及卷号。",
-	}
-	a.report(hint[i])
-}
-
-func (a *app) request(action string) desktop.Request {
-	value := func(id int) string { return text(a.controls[id]) }
-	checked := func(id int) bool { return send(a.controls[id], 0xf0, 0, 0) == 1 }
-	r := desktop.Request{Action: action, Home: value(homeEdit), Volume: value(volumeEdit), Input: value(inputEdit), Output: value(outputEdit), PeerFingerprint: strings.TrimSpace(value(fpEdit)), Stream: checked(opt)}
-	if checked(roleA) {
-		r.Role = "A"
-	} else if checked(roleB) {
-		r.Role = "B"
-	}
-	return r
-}
-func (a *app) block(b bool) {
-	a.busy = b
-	for id, h := range a.controls {
-		if id != reportBox {
-			enable(h, !b)
+	for id := range old {
+		if _, ok := a.visible[id]; !ok {
+			show(a.controls[id], false)
 		}
 	}
+	for id, c := range a.visible {
+		h := a.controls[id]
+		before, had := old[id]
+		if !had || before.bounds != c.bounds {
+			r := a.rect(c.bounds)
+			moveWindow.Call(uintptr(h), uintptr(r.Left), uintptr(r.Top), uintptr(r.Right-r.Left), uintptr(r.Bottom-r.Top), 0)
+		}
+		if c.kind < field && (!had || c.label != before.label) {
+			setText(h, c.label)
+		}
+		if !had {
+			show(h, true)
+		}
+		enable(h, !a.busy)
+		invalidate.Call(uintptr(h), 0, 1)
+	}
+	// Lock the original send draft while an already-paid ciphertext is visible.
+	readOnly := uintptr(0)
+	if a.page == messages && !a.receive && a.public != "" {
+		readOnly = 1
+	}
+	send(a.controls[messageBox], 0xcf, readOnly, 0) // EM_SETREADONLY
+	a.repaint()
 }
-func (a *app) start(req desktop.Request, token [32]byte) {
+func (a *app) clearPage() {
+	send(a.controls[messageBox], 0xcf, 0, 0)
+	a.copied = false
+	a.dirty = false
+	for id := homeEdit; id < lastEdit; id++ {
+		a.put(id, "")
+	}
+	a.public = ""
+	a.status = ""
+	a.failed = false
+	a.role = ""
+	a.stream = false
+}
+func (a *app) leaveLesson() bool {
+	if a.lesson != nil {
+		if err := a.lesson.Close(); err != nil {
+			a.cleanupFailed = true
+			a.clearPage()
+			a.cipher = ""
+			a.step = intro
+			a.layout()
+			a.note("未能清理练习文件。请点“重试清理”，不要使用此练习发送消息。", true)
+			return false
+		}
+	}
+	a.lesson = nil
+	a.cleanupFailed = false
+	a.step = intro
+	a.from = 0
+	a.cipher = ""
+	a.spent = 0
+	return true
+}
+func (a *app) mayLeave() bool {
+	if a.page == learn && a.lesson != nil && a.step != complete && !a.cleanupFailed {
+		return a.confirm(a.window, "结束这次练习？\n练习密码本和当前进度会清除，日常密码本不受影响。")
+	}
+	if a.page == files && (a.value(inputEdit) != "" || a.value(outputEdit) != "") {
+		return a.confirm(a.window, "切换后将清除本页选择的路径，不会删除文件。继续吗？")
+	}
+	if a.page == books && a.bookPage != overview && (a.dirty || a.value(inputEdit) != "" || a.value(fpEdit) != "" || a.value(homeEdit) != "" || a.bookPage == newBook && a.value(nameEdit) != "和朋友的密码本") {
+		return a.confirm(a.window, "离开会清空还没提交的配对信息。继续吗？")
+	}
+	if a.page == messages && a.public != "" && a.copied {
+		return true
+	}
+	if a.page == messages && a.receive && a.value(resultBox) != "" {
+		return a.confirm(a.window, "离开后将清空本页密文和原文，确定继续吗？")
+	}
+	if a.page == messages && (a.value(messageBox) != "" || a.value(resultBox) != "") {
+		if a.public != "" {
+			return a.confirm(a.window, "还没有复制这条密文。确定丢弃它吗？\n如果重新加密，将再次消耗密码本。")
+		}
+		return a.confirm(a.window, "离开会清空还未处理的文字。确定继续吗？")
+	}
+	return true
+}
+func (a *app) navigate(page int) bool {
+	if page < 0 || page >= len(names) || a.busy || page == a.page {
+		return false
+	}
+	if !a.mayLeave() || !a.leaveLesson() {
+		return false
+	}
+	a.clearPage()
+	if page == books && a.profile.Home != "" {
+		a.put(reportBox, "点击“刷新检查”查看当前剩余用量，或选择另一本密码本。")
+	}
+	a.page = page
+	a.receive = false
+	a.bookPage = overview
+	a.layout()
+	if a.page == messages {
+		a.focus(messageBox)
+	}
+	if a.page == files {
+		a.focus(chooseInput)
+	}
+	if a.page == learn {
+		a.focus(primary)
+	}
+	if a.page == books && a.profile.Home != "" {
+		a.openBook(a.profile)
+	}
+	return true
+}
+func (a *app) start(op operation, token [32]byte) {
 	if !pollWorker(a.window) {
-		a.block(false)
-		a.report("无法启动状态通知，本次操作未执行。请关闭窗口重试。")
+		a.busy = false
+		a.layout()
+		a.note("没有启动操作。请重新打开窗口后再试。", true)
 		return
 	}
-	a.block(true)
-	a.report("正在本地核验，请稍候。大卷可能需要完整读取，请不要修改输入文件或关闭程序。")
-	go func() {
-		r, err := desktop.Run(a.registry, req, token)
-		a.done <- completion{req, r, err}
-	}()
+	a.busy = true
+	a.op = op
+	for id := range a.visible {
+		enable(a.controls[id], false)
+	}
+	a.note(op.label+"… 请勿修改文件或关闭程序。", false)
+	go func() { a.done <- op.work(token) }()
 }
-func (a *app) finish(c completion) {
+func (a *app) finish(r outcome) {
 	stopPolling(a.window)
-	if c.err != nil {
-		a.block(false)
-		a.report("未完成   /   " + c.err.Error())
-		return
-	}
-	if c.result.Confirm != "" {
-		if a.confirm != nil && a.confirm(a.window, c.result.Confirm) {
-			a.start(c.req, c.result.Token)
+	op := a.op
+	a.op = operation{}
+	if r.err == nil && r.confirm != "" {
+		if a.confirm != nil && a.confirm(a.window, r.confirm) {
+			a.start(op, r.token)
 			return
 		}
-		a.block(false)
-		a.report("操作已取消，未提交写入。")
+		a.busy = false
+		a.layout()
+		a.note("已取消，未提交写入。", false)
 		return
 	}
-	a.block(false)
-	a.report(c.result.Text)
-}
-func (a *app) choose(id int) {
-	var path string
-	var err error
-	dest := inputEdit
-	switch id {
-	case chooseHome:
-		dest = homeEdit
-		if a.current == 3 && text(a.controls[volumeEdit]) == "0" {
-			path, err = chooseFile(a.window, "指定新站点目录名（只选择，不会建立文件）", true)
-		} else {
-			path, err = chooseFolder(a.window, "选择已有站点目录")
+	a.busy = false
+	if r.err != nil {
+		if a.page == files || (a.page == books && a.bookPage == overview) {
+			a.put(reportBox, "")
+			a.public = ""
 		}
-	case chooseBundle:
-		path, err = chooseFolder(a.window, "选择包含履历及完整材料的生成包目录")
-	case chooseOutput:
-		dest = outputEdit
-		path, err = chooseFile(a.window, "选择尚不存在的新文件", true)
-	case chooseInput:
-		path, err = chooseFile(a.window, "选择"+modes[a.current].input, false)
-	}
-	if err != nil {
-		a.report("选择失败：" + err.Error())
+		if a.page == learn && a.step == exchange && !a.leaveLesson() {
+			return
+		}
+		a.layout()
+		a.note(friendly(r.err), true)
 		return
 	}
-	if path != "" {
-		setText(a.controls[dest], path)
+	a.status = ""
+	a.failed = false
+	op.apply(r)
+	a.layout()
+	if a.page == learn && (a.step == compose || a.step == readCipher) {
+		a.focus(messageBox)
+	} else if a.page == messages && a.public != "" {
+		a.focus(copyResult)
+	} else if a.page == learn || a.page == books && a.bookPage == binding {
+		a.focus(primary)
 	}
 }
-func (a *app) handle(_ hwnd, msg uint32, w, l uintptr) (uintptr, bool) {
+func (a *app) edited(id int) {
+	if a.busy || a.refreshing {
+		return
+	}
+	if _, ok := a.visible[id]; !ok {
+		return
+	}
+	if a.page == books && a.bookPage != overview && id != reportBox {
+		a.dirty = true
+	}
+	if id == messageBox && a.page == messages && a.receive && a.value(resultBox) != "" {
+		a.put(resultBox, "")
+		a.public = ""
+		a.layout()
+	}
+	if a.page == files && (id == inputEdit || id == outputEdit) && a.value(reportBox) != "" {
+		a.put(reportBox, "")
+		a.layout()
+	}
+	a.note("", false)
+}
+func (a *app) handle(h hwnd, msg uint32, w, l uintptr) (uintptr, bool) {
 	switch msg {
-	case 0x138: // WM_CTLCOLORSTATIC: system brush, no application-owned GDI handle.
-		if h := hwnd(l); h != 0 && (h == a.controls[201] || h == a.controls[statusLine]) {
-			return accentLabel(w), true
+	case 0x14: // WM_ERASEBKGND
+		if a.brush != nil {
+			return 1, true
+		}
+	case 0xf:
+		var pi paintInfo
+		dc, _, _ := beginPaint.Call(uintptr(h), uintptr(unsafe.Pointer(&pi)))
+		a.render(dc)
+		endPaint.Call(uintptr(h), uintptr(unsafe.Pointer(&pi)))
+		return 0, true
+	case 0x318: // WM_PRINTCLIENT
+		a.render(w)
+		return 0, true
+	case 0x317: // WM_PRINT: supply the same background when the window is hidden
+		if l&4 != 0 {
+			a.render(w)
+			if l&16 != 0 {
+				nativeDefWindowProc.Call(uintptr(h), uintptr(msg), w, l&^uintptr(8|2|4))
+			}
+			return 0, true
+		}
+	case 0x2b:
+		a.button(l)
+		return 1, true
+	case 0x133, 0x138:
+		if a.brush != nil {
+			textColor.Call(w, a.shade(ink))
+			bgColor.Call(w, a.shade(white))
+			return a.solid(white), true
 		}
 	case 0x10: // WM_CLOSE
 		if a.busy {
 			return 0, true
 		}
-	case 0x113: // WM_TIMER
+		if !a.mayLeave() {
+			return 0, true
+		}
+		if !a.leaveLesson() {
+			dialog(h, "清理提示", "练习临时目录未能安全清理，请稍后检查。", 0x30)
+		}
+	case 2:
+		if !a.busy {
+			a.leaveLesson()
+		}
+	case 0x113:
 		if w != workerTimer || !a.busy {
 			return 0, false
 		}
 		select {
-		case result := <-a.done:
-			a.finish(result)
+		case r := <-a.done:
+			a.finish(r)
 		default:
 		}
 		return 0, true
-	case 0x111: // WM_COMMAND, BN_CLICKED
+	case 0x111:
 		id := int(w & 0xffff)
-		if a.busy || l == 0 || w>>16 != 0 || hwnd(l) != a.controls[id] {
+		if l == 0 || hwnd(l) != a.controls[id] {
 			return 0, false
 		}
-		switch {
-		case id >= navStart && id < navStart+len(modes):
-			a.selectMode(id - navStart)
-		case id == primary || id == secondary:
-			cmd := modes[a.current].action
-			if id == secondary {
-				cmd = modes[a.current].other
-			}
-			if cmd != "" {
-				a.start(a.request(cmd), [32]byte{})
-			}
-		case id == chooseHome || id == chooseOutput || id == chooseInput || id == chooseBundle:
-			a.choose(id)
-		default:
-			return 0, false
+		if w>>16 == 0x501 && (id == messageBox || id == inputEdit || id == outputEdit || id == fpEdit) {
+			a.note("内容太长。请缩短文字或改用文件收发。", true)
+			return 0, true
 		}
-		return 0, true
+		if w>>16 == 0x300 {
+			a.edited(id)
+			return 0, true
+		}
+		if (w>>16 == 0x100 || w>>16 == 0x200) && !a.refreshing {
+			a.repaint()
+		}
+		if w>>16 == 0 && !a.busy && !a.refreshing {
+			if c, ok := a.visible[id]; ok && c.kind < field {
+				a.click(id)
+				return 0, true
+			}
+		}
 	}
 	return 0, false
+}
+func (a *app) click(id int) {
+	if id >= navStart && id < navStart+len(names) {
+		a.navigate(id - navStart)
+		return
+	}
+	switch id {
+	case bookOpen, bookSwitch:
+		a.chooseBook()
+	case bookNew:
+		a.goSetup(false)
+	case bookManage:
+		a.navigate(books)
+	case toFiles:
+		a.navigate(files)
+	case toText:
+		a.navigate(messages)
+	case copyResult, copyFP:
+		if a.public == "" || a.copy(a.window, a.public) != nil {
+			a.note("复制失败。请选中完整密文或指纹，按 Ctrl+C 手动复制。", true)
+			return
+		}
+		a.copied = true
+		a.note("已复制。发送时只把密文交给对方，切勿转发密码本。", false)
+		if a.page == learn {
+			a.note("已复制练习密文。这里不需要真的发送，点击右下角切换角色即可。", false)
+		}
+		if id == copyFP {
+			a.note("已复制本方指纹，请让对方当面核对。", false)
+		}
+	default:
+		switch a.page {
+		case learn:
+			a.lessonClick(id)
+		case messages:
+			a.messageClick(id)
+		case files:
+			a.fileClick(id)
+		case books:
+			a.bookClick(id)
+		}
+	}
+}
+func (a *app) choose(id int) {
+	var s string
+	var err error
+	target := inputEdit
+	switch id {
+	case chooseParent:
+		target = homeEdit
+		s, err = chooseFolder(a.window, "选择保存密码本的私密文件夹")
+	case chooseInput:
+		title := "选择要加密的文件"
+		if a.page == files && a.receive {
+			title = "选择对方发来的密文文件"
+		}
+		if a.page == books {
+			title = "选择全新的原始密码本材料"
+			if a.bookPage == binding {
+				title = "选择对方当面交给你的 .spkey 文件"
+			}
+		}
+		s, err = chooseFile(a.window, title, false)
+	case chooseOutput:
+		target = outputEdit
+		s, err = chooseFile(a.window, "选择尚不存在的输出文件", true)
+	case chooseBundle:
+		s, err = chooseFolder(a.window, "选择完整的密码本生成包目录")
+	}
+	if err != nil {
+		a.note("无法选择此路径。请选择本机文件，输出请使用新文件名。", true)
+		return
+	}
+	if s == "" {
+		return
+	}
+	a.put(target, s)
+	if a.page == books {
+		a.dirty = true
+	}
+	if a.page == files {
+		a.put(reportBox, "")
+		a.layout()
+	}
+	a.note("", false)
+	if a.page == files && id == chooseInput {
+		suggested := filepath.Join(filepath.Dir(s), "消息-"+rand.Text()[:8]+".spmsg")
+		if a.receive {
+			suggested = ""
+		}
+		a.put(outputEdit, suggested)
+		if a.receive {
+			a.note("请用“另存为”选择私密的本地位置，并按对方告知的文件类型取名。", false)
+		}
+	}
+}
+func (a *app) displayName() string {
+	if a.profile.Home == "" {
+		return "尚未选择"
+	}
+	return filepath.Base(a.profile.Home)
+}
+func countLabel(s string) string {
+	n, err := desktop.TextCost(s)
+	if err != nil {
+		if len(s) > desktop.MaxTextBytes {
+			return "超过 64 KiB，请改用文件收发"
+		}
+		if s == "" {
+			return "最多 64 KiB · 支持中文和换行"
+		}
+		return fmt.Sprintf("%d 字节 / 65,536 字节", len(s))
+	}
+	return fmt.Sprintf("%d 字  ·  预计消耗 %d 字节", utf8.RuneCountInString(strings.ReplaceAll(s, "\r\n", "\n")), n)
 }
 func main() {
 	root, err := localstate.Registry()
@@ -335,6 +638,6 @@ func main() {
 		}
 	}
 	if err != nil {
-		dialog(0, "Splitpad", fmt.Sprintf("无法启动：%v", err), 0x10)
+		dialog(0, "Splitpad", "无法启动，请检查本机账户目录和窗口环境。", 0x10)
 	}
 }

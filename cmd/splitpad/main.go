@@ -18,7 +18,13 @@ import (
 const usage = `Splitpad · 双人离线文件实验 / SP01 (experimental)
 
   splitpad demo
-  splitpad init   -home DIR -role A|B -pad RAW
+  splitpad entropy
+  splitpad benchmark [-bytes N]
+  splitpad generate -bytes N -out NEW_DIR -review FILE -assessment FILE
+  splitpad volumes -home DIR
+  splitpad retire -home DIR -volume N -confirm-retire
+  以下命令均支持 [-volume N]，默认 0：
+  splitpad init   -home DIR -role A|B -pad RAW_OR_BUNDLE
   splitpad link   -home DIR -peer EXCHANGE -fingerprint HEX
   splitpad status -home DIR
   splitpad seal   -home DIR -in FILE -out NEW.spmsg
@@ -47,7 +53,7 @@ func main() {
 	args := os.Args[1:]
 	var root string
 	var err error
-	if len(args) > 0 && args[0] != "demo" && !help(args[0]) {
+	if len(args) > 0 && args[0] != "demo" && !help(args[0]) && !hardwareCommand(args[0]) {
 		root, err = registry()
 	}
 	if err == nil {
@@ -73,11 +79,23 @@ func run(args []string, root string, out io.Writer) error {
 		return demo(out)
 	}
 	cmd := args[0]
+	if hardwareCommand(cmd) {
+		return hardware(args, out)
+	}
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	flags.SetOutput(out)
 	var home, role, pad, peer, fp, in, dest string
-	var historical bool
-	flags.StringVar(&home, "home", "", "local profile directory")
+	var historical, confirm bool
+	var volume string
+	if cmd != "volumes" {
+		def := "0"
+		if cmd == "retire" {
+			def = ""
+		}
+		volume = def
+		singleString(flags, &volume, "volume", "local volume number (0=base)")
+	}
+	singleString(flags, &home, "home", "local profile directory")
 	switch cmd {
 	case "init":
 		flags.StringVar(&role, "role", "", "offline-agreed A or B")
@@ -91,7 +109,9 @@ func run(args []string, root string, out io.Writer) error {
 		if cmd == "open" {
 			flags.BoolVar(&historical, "history-only", false, "explicit historical read: skip receive history, still authenticate")
 		}
-	case "status":
+	case "status", "volumes":
+	case "retire":
+		flags.BoolVar(&confirm, "confirm-retire", false, "permanently consume this volume's remaining local send capacity")
 	default:
 		return fmt.Errorf("unknown command %q; use splitpad help", cmd)
 	}
@@ -102,6 +122,14 @@ func run(args []string, root string, out io.Writer) error {
 		return errors.New("expected -home DIR and named options only")
 	}
 	p := station.Profile{Home: home, Registry: root}
+	if cmd == "volumes" {
+		return listVolumes(p, out)
+	}
+	id, err := volumeNumber(volume)
+	if err != nil {
+		return err
+	}
+	p.Volume = id
 	switch cmd {
 	case "init":
 		if len(role) != 1 || pad == "" {
@@ -111,7 +139,7 @@ func run(args []string, root string, out io.Writer) error {
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(out, "role=%s\nfingerprint=%s\nexchange=%s\n", role, own, filepath.Join(home, station.ExchangeName))
+		fmt.Fprintf(out, "role=%s\nfingerprint=%s\nexchange=%s\n", role, own, filepath.Join(p.VolumeDir(), station.ExchangeName))
 		fmt.Fprintln(out, "交换件含密钥，必须保密并当面核验。材料来源未验证。")
 	case "link":
 		if peer == "" || fp == "" {
@@ -121,7 +149,21 @@ func run(args []string, root string, out io.Writer) error {
 			return err
 		}
 		fmt.Fprintln(out, "配对已固定。仅在双方均完成配对后开始使用。")
+	case "retire":
+		if !confirm {
+			return errors.New("retire requires explicit -volume N and -confirm-retire")
+		}
+		burned, err := p.Retire()
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "volume=%d permanently_discarded=%d bytes (local send only)\n", id, burned)
 	case "status":
+		source, err := p.Provenance()
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "volume=%d\nsource=%s\n", id, source)
 		st, err := p.Status()
 		if err != nil {
 			return err

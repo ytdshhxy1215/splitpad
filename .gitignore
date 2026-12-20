@@ -31,3 +31,7 @@
 
 witness
 .splitpad-*
+
+# Keep private generation bundles, receipts and operator evidence local.
+*.spbundle/
+*.private.*

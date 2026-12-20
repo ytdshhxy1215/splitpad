@@ -10,11 +10,7 @@ import (
 )
 
 func (p Profile) paired() (*session, error) {
-	other, err := readExact(p.linkedPath(), exchangeSize)
-	if err != nil {
-		return nil, fmt.Errorf("cannot load paired site: %w", err)
-	}
-	return p.load(other)
+	return p.load(nil)
 }
 
 type Status struct {
@@ -29,6 +25,10 @@ func (p Profile) Status() (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
+	return s.status()
+}
+
+func (s *session) status() (Status, error) {
 	if err := s.pad.check(); err != nil {
 		return Status{}, err
 	}

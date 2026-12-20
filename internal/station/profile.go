@@ -1,5 +1,5 @@
-// Package station connects an offline identity and its immutable material to a
-// single local writer ledger. Its files are confidential, not portable backups.
+// Package station connects an offline identity to immutable volumes, each with
+// its own local writer ledger. Its files are confidential, not portable backups.
 package station
 
 import (
@@ -34,6 +34,7 @@ const (
 // an envelope or a peer. Do not share it over a network file system.
 type Profile struct {
 	Home, Registry string
+	Volume         uint32 // zero selects the original site layout
 }
 
 type exchange struct {
@@ -85,7 +86,27 @@ func (p Profile) Init(role byte, source string) (string, error) {
 	if role != 'A' && role != 'B' {
 		return "", errors.New("role must be A or B")
 	}
-	raw, err := regular(source)
+	var anchor *sitePair
+	var priv ed25519.PrivateKey
+	var err error
+	if p.Volume != 0 {
+		anchor, err = p.rootPair()
+		if err != nil {
+			return "", err
+		}
+		if role != anchor.self.role {
+			return "", errors.New("volume role must match the root pairing")
+		}
+		priv, err = p.signingKey(anchor.self.public)
+		if err != nil {
+			return "", err
+		}
+	}
+	rawPath, manifest, err := materialSource(source)
+	if err != nil {
+		return "", err
+	}
+	raw, err := regular(rawPath)
 	if err != nil {
 		return "", err
 	}
@@ -97,10 +118,10 @@ func (p Profile) Init(role byte, source string) (string, error) {
 	if err = validPadSize(info.Size()); err != nil {
 		return "", err
 	}
-	if err = os.Mkdir(p.Home, 0700); err != nil {
-		return "", fmt.Errorf("new profile required: %w", err)
+	if err = p.createVolumeDir(); err != nil {
+		return "", err
 	}
-	dst, err := os.OpenFile(filepath.Join(p.Home, materialName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	dst, err := os.OpenFile(filepath.Join(p.VolumeDir(), materialName), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
 	if err != nil {
 		return "", err
 	}
@@ -113,17 +134,26 @@ func (p Profile) Init(role byte, source string) (string, error) {
 		return "", errors.Join(err, closeErr)
 	}
 
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
-	if err != nil {
+	if anchor != nil && digest == anchor.self.digest {
+		return "", errors.New("a new volume requires fresh material")
+	}
+	if err = saveProvenance(p.VolumeDir(), manifest, digest, info.Size()); err != nil {
 		return "", err
 	}
+	if p.Volume == 0 {
+		_, priv, err = ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			return "", err
+		}
+		if err = Publish(filepath.Join(p.Home, identityName), priv.Seed()); err != nil {
+			return "", err
+		}
+	}
+	pub := priv.Public().(ed25519.PublicKey)
 	self := exchange{role: role, length: uint64(info.Size()), public: pub, digest: digest}
 	rand.Read(self.id[:])
 	rand.Read(self.key[:])
-	if err = Publish(filepath.Join(p.Home, identityName), priv.Seed()); err != nil {
-		return "", err
-	}
-	if err = Publish(filepath.Join(p.Home, ExchangeName), self.encode(priv)); err != nil {
+	if err = Publish(filepath.Join(p.VolumeDir(), ExchangeName), self.encode(priv)); err != nil {
 		return "", err
 	}
 	return fingerprint(pub), nil
@@ -170,18 +200,49 @@ type session struct {
 	pad      padRef
 }
 
-func (p Profile) load(other []byte) (*session, error) {
+// All volumes share the single signing seed at the root. Check it against
+// the signed public identity before using it, even for historical reads.
+func (p Profile) signingKey(public ed25519.PublicKey) (ed25519.PrivateKey, error) {
 	seed, err := readExact(filepath.Join(p.Home, identityName), ed25519.SeedSize)
 	if err != nil {
 		return nil, err
 	}
 	sk := ed25519.NewKeyFromSeed(seed)
-	own, err := readExact(filepath.Join(p.Home, ExchangeName), exchangeSize)
+	clear(seed)
+	if !public.Equal(sk.Public()) {
+		return nil, errors.New("invalid local identity or exchange")
+	}
+	return sk, nil
+}
+
+// A sitePair holds signed metadata only; neither material nor ledger needs
+// to be online to validate it.
+type sitePair struct {
+	self, peer exchange
+	binding    [32]byte
+}
+
+// A nil other selects the pinned exchange; Link supplies the candidate instead.
+func (p Profile) readPair(other []byte) (*sitePair, error) {
+	if err := p.checkVolumeDir(); err != nil {
+		return nil, err
+	}
+	if other == nil {
+		if err := requireDir(filepath.Dir(p.linkedPath())); err != nil {
+			return nil, fmt.Errorf("cannot load paired site: %w", err)
+		}
+		var err error
+		other, err = readExact(p.linkedPath(), exchangeSize)
+		if err != nil {
+			return nil, fmt.Errorf("cannot load paired site: %w", err)
+		}
+	}
+	own, err := readExact(filepath.Join(p.VolumeDir(), ExchangeName), exchangeSize)
 	if err != nil {
 		return nil, err
 	}
 	me, err := parseExchange(own)
-	if err != nil || !me.public.Equal(sk.Public()) {
+	if err != nil {
 		return nil, errors.New("invalid local identity or exchange")
 	}
 	peer, err := parseExchange(other)
@@ -197,6 +258,34 @@ func (p Profile) load(other []byte) (*session, error) {
 	if err = validPadSize(int64(me.length)); err != nil {
 		return nil, err
 	}
+	// Preserve the original binding verbatim for volume zero. A copied
+	// subdirectory cannot reuse the writer claim under a different number.
+	records := bytes.Join([][]byte{own, other}, nil)
+	if p.Volume != 0 {
+		records = binary.BigEndian.AppendUint32(records, p.Volume)
+	}
+	return &sitePair{self: me, peer: peer, binding: sha256.Sum256(records)}, nil
+}
+
+func (p Profile) load(other []byte) (*session, error) {
+	pair, err := p.readPair(other)
+	if err != nil {
+		return nil, err
+	}
+	if p.Volume != 0 {
+		anchor, err := p.rootPair()
+		if err != nil {
+			return nil, err
+		}
+		if err := pair.checkAnchor(anchor); err != nil {
+			return nil, err
+		}
+	}
+	me, peer := pair.self, pair.peer
+	sk, err := p.signingKey(me.public)
+	if err != nil {
+		return nil, err
+	}
 	book := me.id
 	if me.role == 'B' {
 		book = peer.id
@@ -208,9 +297,8 @@ func (p Profile) load(other []byte) (*session, error) {
 	// The registry name is private and independent of file names and peer IDs.
 	// Copying the source file to a second profile cannot reset this direction.
 	root := filepath.Join(p.Registry, hex.EncodeToString(me.digest[:]), string(me.role))
-	binding := sha256.Sum256(bytes.Join([][]byte{own, other}, nil))
-	store := ledger.Store{Path: root, Binding: binding, Capacity: ep.Capacity}
-	pad := padRef{name: filepath.Join(p.Home, materialName), size: int64(me.length), digest: me.digest}
+	store := ledger.Store{Path: root, Binding: pair.binding, Capacity: ep.Capacity}
+	pad := padRef{name: filepath.Join(p.VolumeDir(), materialName), size: int64(me.length), digest: me.digest}
 	return &session{endpoint: ep, ledger: store, pad: pad}, nil
 }
 
@@ -254,7 +342,7 @@ func (r padRef) ReadAt(b []byte, off int64) (int, error) {
 	return f.ReadAt(b, off)
 }
 
-func (p Profile) linkedPath() string { return filepath.Join(p.Home, "paired", peerName) }
+func (p Profile) linkedPath() string { return filepath.Join(p.VolumeDir(), "paired", peerName) }
 
 // Link pins a separately verified public fingerprint. First acquire an
 // exclusive local pairing gate, then the per-user pad+direction writer claim.

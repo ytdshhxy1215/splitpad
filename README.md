@@ -4,7 +4,7 @@
 
 > **实验原型，不用于真实敏感通信。** SP01 和 SP02 是自定义组合，未经过独立密码学审查。支持外部导入和有审核前提的 Intel RDSEED 采集，不认证物理熵；没有前向保密、后量子签名、设备恢复或存储加密。示例中的临时数据不具备物理熵资格。
 
-[只读检查与故障演练](docs/REHEARSAL.md) · [大文件与消耗预览](docs/STREAMING.md) · [采样、履历与多卷操作](docs/MATERIALS.md) · [技术基线](docs/DESIGN.md) · [第一阶段施工与验收](docs/PHASE1.md) · [本地文件与故障处置](docs/OPERATIONS.md)
+[Windows 桌面版](docs/DESKTOP.md) · [只读检查与故障演练](docs/REHEARSAL.md) · [大文件与消耗预览](docs/STREAMING.md) · [采样、履历与多卷操作](docs/MATERIALS.md) · [技术基线](docs/DESIGN.md) · [第一阶段施工与验收](docs/PHASE1.md) · [本地文件与故障处置](docs/OPERATIONS.md)
 
 ## 先试演示
 
@@ -15,6 +15,15 @@ go run ./cmd/splitpad demo
 ```
 
 演示只用隔离的临时目录、合成材料和两个临时身份，退出时清理；不接触日常站点或账本。Alice 发两次，Bob 先读第 2 条、再读第 1 条、重读第 2 条，最后 Alice 收到回复。应看到 `duplicate=true` 一次，以及 `A: used=512 / 32768 bytes` 和 `B: used=256 / 32768 bytes`。重复打开没有消耗发送余额。
+
+## Windows 原生桌面版
+
+```powershell
+go build -mod=readonly -trimpath -ldflags="-H=windowsgui" -o bin/splitpad-desktop.exe ./cmd/splitpad-desktop
+.\bin\splitpad-desktop.exe
+```
+
+本地窗口提供新建站点与分卷、线下绑定、额度预览、文件加解密和只读核验，与 CLI 共用同一账本，不运行网络服务。按 [桌面版指引](docs/DESKTOP.md) 进行双端模拟。已初始化的站点可通过“本方指纹”或 `splitpad fingerprint -home DIR` 再次查看公钥指纹，**不要重新初始化旧材料**。
 
 ## 硬件诊断与分卷
 

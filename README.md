@@ -2,9 +2,9 @@
 
 在可信环境下交换一份原始随机卷和两份机密交换件，之后用普通文件传递消息。不需要服务器、双方同时在线、时间同步或已读确认。项目采用 [MIT](LICENSE) 许可证，以 Go 实现。
 
-> **实验原型，不用于真实敏感通信。** SP01 是自定义组合，未经过独立密码学审查。支持外部导入和有审核前提的 Intel RDSEED 采集，不认证物理熵；没有前向保密、后量子签名、设备恢复或存储加密。示例中的临时数据不具备物理熵资格。
+> **实验原型，不用于真实敏感通信。** SP01 和 SP02 是自定义组合，未经过独立密码学审查。支持外部导入和有审核前提的 Intel RDSEED 采集，不认证物理熵；没有前向保密、后量子签名、设备恢复或存储加密。示例中的临时数据不具备物理熵资格。
 
-[采样、履历与多卷操作](docs/MATERIALS.md) · [技术基线](docs/DESIGN.md) · [第一阶段施工与验收](docs/PHASE1.md) · [本地文件与故障处置](docs/OPERATIONS.md)
+[大文件与消耗预览](docs/STREAMING.md) · [采样、履历与多卷操作](docs/MATERIALS.md) · [技术基线](docs/DESIGN.md) · [第一阶段施工与验收](docs/PHASE1.md) · [本地文件与故障处置](docs/OPERATIONS.md)
 
 ## 先试演示
 
@@ -48,18 +48,30 @@ go run ./cmd/splitpad benchmark -bytes 4194304
 
 ```sh
 ./splitpad status -home alice
+./splitpad plan -home alice -in note.txt
 ./splitpad seal -home alice -in note.txt -out note.spmsg
 ./splitpad open -home bob -in note.spmsg -out received.txt
 ./splitpad open -home bob -in note.spmsg -out another-copy.txt
 ```
 
-单封输入上限 **8 MiB**，内层大小向上取整到 256 字节，发送开销为 `ceil((输入字节数 + 68) / 256) × 256`，信封另有 94 字节。不会覆盖已有输出；重发请复制已生成的密文。余额不足、账本异常或已冻结都不允许自动降级。
+小文件（≤8 MiB）默认 SP01，消耗 `ceil((输入字节数 + 68) / 256) × 256`，信封另有 94 字节。较大文件自动使用 SP02，按 `输入字节数 + 72` 向上取整到 256 的倍数，一次预留。小文件也可在 `plan` 和 `seal` 两条命令中都加 `-stream`。`open` 自动识别两种格式。不会覆盖已有输出；重发请复制已生成的密文。余额不足、账本异常或已冻结都不允许自动降级。
+
+## 载体与预览
+
+`plan -json` 提供机器可读的消耗、余量、套件与限制快照。`pack`、`unpack` 只改变信封的运输形式，不触及站点和账本。例如：
+
+```sh
+./splitpad pack -codec base64 -in note.spmsg -out note.b64
+./splitpad unpack -codec base64 -in note.b64 -out note-copy.spmsg
+```
+
+载体转换不等于验证，需运行 `open`。详见 [SP02 格式和大文件操作](docs/STREAMING.md)。
 
 ## 限制与开发检查
 
 - A 和 B 各占一半，每个方向只有一个发送站点。消费分配先提交，失败不回收。局部账本不一致时拒绝继续；所有文件一起回滚无法由本机自行识别。**不要通过删除状态、改目录、复制站点或重新登记旧材料恢复发送。**
 - 交换件、原始卷和站点文件以未加密形式存放，请使用账号独占的本地文件夹。临时文件与最终输出要求本地硬链接支持。诊断信息也可能敏感，请勿直接公开。
-- 不支持多设备、时间片、MLS、群聊或聊天客户端。大文件流式支持见施工计划。
+- 不支持多设备、时间片、MLS、群聊或聊天客户端。
 
 ```sh
 go mod verify

@@ -37,6 +37,10 @@ func ReadBounded(path string, limit int) ([]byte, error) {
 		return nil, err
 	}
 	defer f.Close()
+	return readBoundedFile(f, limit)
+}
+
+func readBoundedFile(f *os.File, limit int) ([]byte, error) {
 	info, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -87,6 +91,14 @@ func CheckOutput(path string) error {
 // path, even if a concurrent writer wins the race. Use a private directory on
 // a local filesystem with hard-link support. No unsafe overwrite fallback.
 func Publish(path string, data []byte) error {
+	return staged(path, func(w io.Writer) error {
+		_, err := w.Write(data)
+		return err
+	})
+}
+
+// The destination is linked only after the producer, Sync and Close all succeed.
+func staged(path string, produce func(io.Writer) error) error {
 	if err := CheckOutput(path); err != nil {
 		return err
 	}
@@ -95,7 +107,7 @@ func Publish(path string, data []byte) error {
 		return err
 	}
 	defer os.Remove(f.Name())
-	if _, err = f.Write(data); err == nil {
+	if err = produce(f); err == nil {
 		err = f.Sync()
 	}
 	closeErr := f.Close()

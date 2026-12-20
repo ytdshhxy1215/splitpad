@@ -20,17 +20,52 @@ func (a *app) box(id, x, y, w, h int, kind int) {
 	})
 }
 func (a *app) onPaint(f func(painter)) { a.scene = append(a.scene, f) }
+
+var menu = []struct{ page, y int }{
+	{messages, 121}, {files, 163}, {books, 237}, {keys, 279}, {randomFiles, 321}, {pictures, 396}, {learn, 470},
+}
+
+func (a *app) rail() {
+	if a.cleanupFailed {
+		return
+	}
+	for _, item := range menu {
+		a.btn(navStart+item.page, 14, item.y, 172, 38, names[item.page], navButton)
+	}
+	if a.lesson != nil {
+		a.btn(asLin, 17, 563, 79, 35, "小林  A", selected(a.who == 0))
+		a.btn(asXia, 103, 563, 79, 35, "小夏  B", selected(a.who == 1))
+		a.btn(reset, 17, 612, 165, 38, "退出练习", softButton)
+	}
+}
+func selected(on bool) int {
+	if on {
+		return chosenButton
+	}
+	return plainButton
+}
 func (a *app) draw(p painter) {
 	p.fill(0, 0, windowW, windowH, paper)
 	p.fill(0, 0, railW, windowH, navy)
-	p.mark(23, 25)
-	p.say(70, 23, 122, 38, "Splitpad", brandFace, white)
-	p.say(24, 72, 160, 22, "双人离线工具箱", captionFace, dim)
-	p.fill(23, 112, 153, 1, deep)
-	p.fill(23, windowH-142, 153, 1, deep)
-	p.circle(30, windowH-110, 4, mint)
-	p.say(43, windowH-123, 139, 26, "仅在本机处理", miniFace, white)
-	p.wrap(24, windowH-86, 154, 60, "当前为实验版。\n请勿发送敏感信息。", captionFace, dim)
+	p.mark(24, 23)
+	p.say(71, 21, 119, 39, "Splitpad", brandFace, white)
+	p.say(24, 63, 164, 21, "双人离线工具箱", captionFace, dim)
+	for _, g := range []struct {
+		title string
+		y     int
+	}{{"日常收发", 94}, {"密钥管理", 210}, {"载体工具", 369}, {"入门", 443}} {
+		p.say(25, g.y, 80, 22, g.title, miniFace, dim)
+		p.fill(92, g.y+11, 83, 1, deep)
+	}
+	p.fill(22, 520, 155, 1, deep)
+	if a.lesson != nil {
+		p.circle(27, 543, 4, gold)
+		p.say(39, 531, 155, 25, "练习中   /   "+people[a.who], boldFace, white)
+	} else {
+		p.circle(28, 563, 4, mint)
+		p.say(41, 550, 151, 26, "日常模式  ·  离线", miniFace, white)
+		p.wrap(24, 592, 155, 63, "当前为实验版。\n请勿发送敏感信息。", captionFace, dim)
+	}
 	for _, f := range a.scene {
 		f(p)
 	}
@@ -41,16 +76,22 @@ func (a *app) draw(p painter) {
 		}
 		p.circle(240, 642, 4, c)
 		p.wrap(254, 631, 711, 51, a.status, regularFace, c)
-	} else if a.page == learn {
-		p.say(234, 629, 728, 32, "练习使用临时数据。退出练习时会清理，不消耗你的日常密码本。", captionFace, muted)
 	} else {
-		p.say(234, 629, 730, 32, "密码本和配对文件都要保密。通过聊天工具发送时，只发送加密结果。", captionFace, muted)
+		msg := "将鼠标停在  ?  上查看说明，也可以用 Tab 选中后按空格。"
+		if a.lesson != nil {
+			msg = "练习文件只保存在临时目录，退出练习后清理。请勿使用真实资料。"
+		}
+		p.say(234, 629, 730, 32, msg, captionFace, muted)
 	}
 }
 func (a *app) header(title, sub string) {
 	a.onPaint(func(p painter) {
-		p.say(233, 23, 548, 43, title, titleFace, ink)
-		p.say(234, 72, 734, 25, sub, regularFace, muted)
+		p.say(233, 23, 503, 43, title, titleFace, ink)
+		if cue := a.practiceHint(); cue != "" {
+			p.say(234, 72, 734, 25, cue, regularFace, green)
+		} else {
+			p.say(234, 72, 734, 25, sub, regularFace, muted)
+		}
 	})
 }
 func (p painter) card(y, h int) { p.shape(232, y, 736, h, 15, white, line) }
@@ -66,6 +107,21 @@ func bookLabel(id uint32) string {
 	return fmt.Sprintf("密码本 %d", id)
 }
 func (a *app) selector() {
+	a.btn(useBook, 435, 28, 103, 38, "密码本", selected(!a.publicMode))
+	a.btn(useKey, 544, 28, 130, 38, "公钥加密", selected(a.publicMode))
+	a.help(hintMode, 682, 35)
+	if a.publicMode {
+		title := "对方公钥"
+		if a.receive {
+			title = "我的私钥"
+		}
+		a.onPaint(func(p painter) { p.card(116, 68); p.say(255, 128, 73, 43, title, boldFace, ink) })
+		a.help(hintKey, 326, 138)
+		a.box(keyEdit, 361, 129, 353, 42, field)
+		a.btn(chooseKey, 724, 131, 112, 38, "选择密钥…", plainButton)
+		a.btn(toKeys, 845, 131, 101, 38, "管理密钥", softButton)
+		return
+	}
 	a.onPaint(func(p painter) {
 		p.card(116, 68)
 		p.icon(3, 253, 137, green, white)
@@ -100,6 +156,9 @@ func (a *app) messageView() {
 	if a.receive {
 		desc = "请粘贴对方发来的整条密文。只有通过验证，原文才会显示在下方。"
 	}
+	if a.publicMode {
+		desc = "使用对方公钥加密，接收用自己的私钥。请核对指纹，公钥加密不能证明发件人身份。"
+	}
 	a.header("文字收发", desc)
 	a.toggle()
 	a.selector()
@@ -108,10 +167,16 @@ func (a *app) messageView() {
 		first, second := "要发送的文字", "加密结果"
 		if a.receive {
 			first, second = "收到的密文  ·  以 Splitpad: 开头", "解密后的原文"
+			if a.publicMode {
+				first = "收到的密文  ·  以 SplitpadAge: 开头"
+			}
 		}
 		p.inputTitle(256, 216, first)
 		if !a.receive {
 			counter := countLabel(a.value(messageBox))
+			if a.publicMode {
+				counter = fmt.Sprintf("%d / 65,536 字节  ·  不消耗密码本", len(a.value(messageBox)))
+			}
 			if a.public != "" {
 				counter = "已加密  ·  原文只读"
 			}
@@ -123,6 +188,11 @@ func (a *app) messageView() {
 			p.say(271, 461, 638, 30, "完成后，结果会显示在这里。", captionFace, muted)
 		}
 	})
+	if a.receive {
+		a.help(hintCipher, 526, 217)
+	} else {
+		a.help(hintMessage, 359, 217)
+	}
 	a.box(messageBox, 255, 250, 690, 130, multiField)
 	// Keep an empty result out of the tab order until it exists.
 	if a.value(resultBox) != "" {
@@ -148,6 +218,9 @@ func (a *app) fileView() {
 	if a.receive {
 		desc = "选择收到的 .spmsg 文件。可以先核验来源，再保存原文件。"
 	}
+	if a.publicMode {
+		desc = "使用单个接收者的 age 密钥，支持经典和混合后量子方案。公钥加密不能证明发件人身份。"
+	}
 	a.header("文件收发", desc)
 	a.toggle()
 	a.selector()
@@ -167,7 +240,9 @@ func (a *app) fileView() {
 	a.btn(chooseInput, 815, 250, 130, 41, "选择文件…", plainButton)
 	a.box(outputEdit, 255, 337, 549, 41, field)
 	a.btn(chooseOutput, 815, 337, 130, 41, "另存为…", plainButton)
-	if !a.receive {
+	a.help(hintOutput, 389, 305)
+	if !a.receive && !a.publicMode {
+		a.help(hintStream, 467, 399)
 		caption := "文件格式   自动选择"
 		style := plainButton
 		if a.stream {
@@ -176,8 +251,14 @@ func (a *app) fileView() {
 		}
 		a.btn(opt, 255, 392, 203, 36, caption, style)
 		a.onPaint(func(p painter) {
-			p.say(475, 393, 454, 32, "超过 8 MiB 自动使用新版格式。一般无需更改。", captionFace, muted)
+			p.say(502, 393, 427, 32, "超过 8 MiB 自动使用新版格式。一般无需更改。", captionFace, muted)
 		})
+	}
+	if !a.receive && a.publicMode {
+		a.onPaint(func(p painter) {
+			p.say(256, 391, 675, 37, "可以直接选择已加密的 .spmsg 文件，再加一层公钥保护。", captionFace, green)
+		})
+		a.help(hintLayer, 645, 398)
 	}
 	if a.value(reportBox) != "" {
 		a.box(reportBox, 255, 442, 690, 87, resultField)
@@ -186,6 +267,9 @@ func (a *app) fileView() {
 			helper := "可以先预览消耗，不会扣除额度。"
 			if a.receive {
 				helper = "只核验不会写出文件，也不会登记这条消息。"
+			}
+			if a.publicMode {
+				helper = "确认窗口会显示密钥算法和公钥指纹。请先通过可信渠道逐位核对。"
 			}
 			p.shape(255, 443, 690, 80, 9, paper, paper)
 			p.say(270, 451, 642, 25, "操作结果", miniFace, muted)
@@ -196,7 +280,18 @@ func (a *app) fileView() {
 	if a.receive {
 		first, second = "解密并保存", "只核验"
 	}
-	a.btn(secondary, 641, 550, 137, 40, second, plainButton)
+	if a.fileDone && !a.receive {
+		a.btn(toPicture, 255, 550, 119, 40, "藏入图片", softButton)
+		if !a.publicMode {
+			a.btn(addLayer, 383, 550, 139, 40, "再加公钥层", softButton)
+			a.help(hintLayer, 532, 558)
+		}
+	} else if a.fileDone && a.receive && a.publicMode && a.innerBook {
+		a.btn(addLayer, 255, 550, 175, 40, "继续解密码本层", softButton)
+	}
+	if !a.publicMode {
+		a.btn(secondary, 641, 550, 137, 40, second, plainButton)
+	}
 	a.btn(primary, 790, 550, 155, 40, first, mainButton)
 }
 func (a *app) bookView() {
@@ -210,6 +305,9 @@ func (a *app) bookView() {
 		if a.profile.Home == "" {
 			p.say(262, 143, 654, 32, "选择一种方式开始", sectionFace, ink)
 			steps := [][2]string{{"我已经和对方配过对", "打开原来保存身份和密码本的文件夹，不是单个文件。"}, {"第一次和朋友配对", "双方分别导入同一份全新材料，再当面交换配对文件、核对身份。"}, {"还没有材料，想先试一下", "用本机临时密码本扮演两个人，无需提前准备文件。"}}
+			if a.lesson != nil {
+				steps[2] = [2]string{"需要回顾流程", "查看两人配对、交换指纹和收发文字的操作顺序。"}
+			}
 			for i, r := range steps {
 				y := 205 + i*120
 				p.badge(261, y, 48, fmt.Sprintf("0%d", i+1))
@@ -232,9 +330,16 @@ func (a *app) bookView() {
 	if a.profile.Home == "" {
 		a.btn(bookOpen, 773, 211, 161, 42, "打开密码本", mainButton)
 		a.btn(bookNew, 773, 331, 161, 42, "新建配对", softButton)
-		a.btn(resume, 773, 451, 161, 42, "进入新手练习", plainButton)
+		tutorial := "进入新手练习"
+		if a.lesson != nil {
+			tutorial = "查看练习指南"
+		}
+		a.btn(resume, 773, 451, 161, 42, tutorial, plainButton)
+		a.help(hintSource, 475, 331)
 		return
 	}
+	a.help(hintBalance, 408, 335)
+	a.help(hintVolume, 328, 244)
 	a.btn(bookSwitch, 798, 136, 145, 38, "打开其他文件夹", plainButton)
 	if len(a.ids) > 1 {
 		a.btn(prevVol, 352, 239, 42, 37, "‹", plainButton)
@@ -269,6 +374,8 @@ func (a *app) setupView() {
 			p.inputTitle(258, 396, "输入对方展示的 64 位公钥指纹")
 			p.say(258, 493, 657, 30, "配对文件包含秘密，只能当面交给对方。不要把整个密码本文件夹发给别人。", captionFace, muted)
 		})
+		a.help(hintPeer, 502, 302)
+		a.help(hintFP, 494, 396)
 		a.box(reportBox, 256, 167, 687, 87, resultField)
 		a.btn(copyFP, 812, 132, 131, 31, "复制我的指纹", softButton)
 		a.box(inputEdit, 255, 336, 545, 43, field)
@@ -282,7 +389,7 @@ func (a *app) setupView() {
 	if extra {
 		title = "追加密码本"
 	}
-	a.header(title, "第 1 步，共 2 步。双方各自准备同一份全新材料。没有材料时，请先试试新手练习。")
+	a.header(title, "第 1 步，共 2 步。请先准备双方共同持有的全新材料。")
 	a.onPaint(func(p painter) {
 		p.card(116, 498)
 		p.inputTitle(258, 136, "密码本名称")
@@ -296,9 +403,14 @@ func (a *app) setupView() {
 			p.say(260, 235, 207, 38, "新密码本编号", regularFace, muted)
 		}
 	})
+	a.help(hintSource, 571, 302)
+	a.help(hintRole, 420, 403)
 	if extra {
+		a.help(hintVolume, 367, 242)
 		a.box(volumeEdit, 415, 234, 127, 41, field)
 	} else {
+		a.help(hintName, 348, 136)
+		a.help(hintFolder, 308, 242)
 		a.box(nameEdit, 255, 171, 688, 42, field)
 		a.onPaint(func(p painter) { p.say(257, 234, 107, 42, "保存在", boldFace, ink) })
 		a.box(homeEdit, 335, 234, 465, 42, field)
@@ -322,5 +434,5 @@ func (a *app) setupView() {
 		a.btn(roleA, 255, 436, 210, 39, "我是发起人  A", kindA)
 		a.btn(roleB, 474, 436, 210, 39, "我是另一方  B", kindB)
 	}
-	a.btn(primary, 765, 545, 178, 43, "下一步，核对身份", mainButton)
+	a.btn(primary, 738, 545, 205, 43, "创建并核对身份", mainButton)
 }

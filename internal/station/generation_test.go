@@ -180,3 +180,18 @@ func TestGenerationFailuresPublishNothing(t *testing.T) {
 		})
 	}
 }
+
+func TestSystemRandomIsNotPadMaterial(t *testing.T) {
+	dir := t.TempDir()
+	for _, name := range []string{"sample.random", "SAMPLE.RANDOM"} {
+		path := filepath.Join(dir, name)
+		data := make([]byte, 1024)
+		rand.Read(data)
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := materialSource(path); err == nil {
+			t.Fatal("accepted a marked system random file")
+		}
+	}
+}

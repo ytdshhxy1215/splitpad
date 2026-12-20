@@ -3,10 +3,10 @@
 package main
 
 import (
-	"fmt"
-	"strings"
+	"path/filepath"
 
 	"github.com/ytdshhxy1215/splitpad/internal/desktop"
+	"github.com/ytdshhxy1215/splitpad/internal/station"
 )
 
 func (p painter) avatar(x, y, i int) {
@@ -59,201 +59,181 @@ func (p painter) bookArt(x, y int, paired bool) {
 		p.stroke(mint, 2, x+22, y-25, x+27, y-20, x+35, y-29)
 	}
 }
-func (a *app) lessonView() {
-	if a.cleanupFailed {
-		a.header("请重试清理", "练习已停止，但临时文件未能清理。关闭占用这些文件的程序后再试。")
-		a.btn(reset, 245, 145, 150, 43, "重试清理", mainButton)
+
+// The tutorial has no special pairing, send or receive operations. Only the
+// selected directories, account state, and the short cues change with the actor.
+type bookState struct {
+	registry, boundRole, localFP string
+	profile                      station.Profile
+	ids                          []uint32
+	pending                      bool
+}
+
+func (a *app) state() bookState {
+	return bookState{a.registry, a.boundRole, a.localFP, a.profile, a.ids, a.pendingPair}
+}
+func (a *app) restore(s bookState) {
+	a.clearPage()
+	a.registry, a.profile, a.ids, a.localFP, a.boundRole, a.pendingPair = s.registry, s.profile, s.ids, s.localFP, s.boundRole, s.pending
+	a.receive, a.publicMode = false, false
+	a.page, a.bookPage = books, overview
+	if s.pending {
+		a.showPairing()
+	} else if s.profile.Home != "" {
+		a.put(reportBox, "已配对。点“刷新检查”查看余额，或直接去写消息。")
+	}
+	a.layout()
+}
+func (a *app) changeActor(who int) {
+	if a.lesson == nil || a.who == who || a.cleanupFailed || !a.mayLeave() {
 		return
 	}
-	title := "第一次用 Splitpad？"
-	if a.step > intro {
-		title = "练习一次双人收发"
-	}
-	if a.step == complete {
-		title = "练习完成"
-	}
-	a.header(title, "在这台电脑上扮演两个人，亲手发出并读回一条消息。无需准备任何文件。")
-	a.onPaint(func(p painter) {
-		p.badge(835, 32, 131, "仅本机练习")
-		p.card(116, 67)
-		for i, name := range []string{"建密码本", "配对", "写消息", "传密文", "解密"} {
-			x := 256 + i*144
-			bg, fg, number := paper, muted, muted
-			switch {
-			case i < a.step:
-				bg, fg, number = tint, green, green
-			case i == a.step:
-				bg, fg, number = green, green, white
-			}
-			p.circle(x+14, 149, 14, bg)
-			if i < a.step {
-				p.stroke(green, 2, x+8, 149, x+12, 153, x+20, 144)
-			} else {
-				p.center(x+1, 134, 26, 29, fmt.Sprint(i+1), miniFace, number)
-			}
-			p.say(x+37, 133, 76, 32, name, boldFace, fg)
-			if i != 4 {
-				p.fill(x+111, 149, 23, 1, line)
-			}
-		}
-		p.card(198, 416)
-	})
-	sender, recipient := people[a.from], people[1-a.from]
-	switch a.step {
-	case intro, exchange:
-		paired := a.step == exchange
-		title, desc, button := "先给小林和小夏建一本密码本", "密码本是一份两人共享的秘密。小林用前半本发消息，小夏用后半本。", "创建练习密码本  →"
-		if paired {
-			title, desc, button = "同一本密码本，两人各有一份", "平时要当面交换配对文件，核对双方身份。这次点击下方按钮，让两人自动配对。", "模拟当面配对  →"
-		}
-		a.onPaint(func(p painter) {
-			p.shape(262, 223, 676, 165, 12, pale, pale)
-			for i, x := range []int{417, 783} {
-				p.avatar(x, 289, i)
-				p.center(x-70, 337, 140, 32, people[i]+[]string{" · 发送人", " · 收件人"}[i], boldFace, ink)
-			}
-			p.bookArt(600, 290, paired)
-			caption := "共用一本"
-			if paired {
-				caption = "每人一份副本"
-			}
-			p.center(507, 338, 186, 30, caption, captionFace, green)
-			p.center(257, 406, 686, 38, title, sectionFace, ink)
-			p.center(245, 452, 710, 29, desc, regularFace, muted)
-			if !paired {
-				p.center(243, 560, 714, 25, "约 1 分钟 · 使用临时练习材料，请不要输入真实秘密。", captionFace, hint)
-			} else {
-				p.center(243, 560, 714, 25, "配对文件里有秘密，不能像普通消息一样转发。", captionFace, hint)
-			}
-		})
-		a.btn(primary, 481, 495, 238, 48, button, mainButton)
-	case compose, handoff, readCipher, complete:
-		heading := "你是" + sender + "，给" + recipient + "写一句话"
-		caption := "可以改写下面的示例。点击加密后，看看原文会变成什么。"
-		action := "加密这条消息  →"
-		if a.step == handoff {
-			heading = "这就是要交给" + recipient + "的密文"
-			caption = "实际发送时，只把下方这一整段交给对方。这次切换角色就会自动传递。"
-			action = "切换到" + recipient + "  →"
-		}
-		if a.step == readCipher {
-			heading = "现在你是" + recipient + "，收到了密文"
-			caption = "密文已经替你填好。点击解密，使用自己的那份密码本查看原文。"
-			action = "解密并查看原文  →"
-		}
-		if a.step == complete {
-			heading = "成功！" + recipient + "读到了" + sender + "的消息"
-			caption = "下方是核验通过的原文。你可以换个方向回复一次，或结束练习。"
-			action = "以" + recipient + "的身份回复"
-		}
-		a.onPaint(func(p painter) {
-			p.say(258, 222, 675, 37, heading, sectionFace, ink)
-			p.say(258, 266, 681, 27, caption, regularFace, muted)
-			note := "只输入练习内容，别填真实秘密。"
-			switch a.step {
-			case compose:
-				note = countLabel(a.value(messageBox)) + "    ·    只消耗练习密码本"
-			case handoff:
-				note = fmt.Sprintf("已消耗 %d 字节。转发同一段密文无需再加密。", a.spent)
-			case readCipher:
-				note = "可以试着改动密文，再用“恢复密文”找回原来的内容。"
-			case complete:
-				note = "你已经完成建本、配对、加密、传递和解密。"
-			}
-			p.say(258, 484, 680, 30, note, captionFace, green)
-		})
-		if a.step == compose || a.step == readCipher {
-			a.box(messageBox, 256, 310, 687, 161, multiField)
-		} else {
-			a.box(resultBox, 256, 310, 687, 161, resultField)
-		}
-		a.btn(primary, 733, 540, 210, 46, action, mainButton)
-		if a.step == handoff {
-			a.btn(copyResult, 258, 540, 132, 46, "复制密文", plainButton)
-		}
-		if a.step == readCipher {
-			a.btn(recover, 258, 540, 132, 46, "恢复密文", plainButton)
-		}
-		if a.step == complete {
-			label := "结束，去配对"
-			if a.profile.Home != "" {
-				label = "返回我的密码本"
-			}
-			a.btn(secondary, 258, 540, 172, 46, label, softButton)
-		}
-	}
-	if a.step != intro {
-		a.btn(reset, 681, 29, 130, 36, "重新练习", flatButton)
+	a.players[a.who] = a.state()
+	a.who = who
+	a.restore(a.players[who])
+	if a.profile.Home != "" && !a.pendingPair {
+		a.note("已切换到"+people[who]+"。有密文要打开？点“文字收发” → “我已收到”，再按 Ctrl+V 粘贴。", false)
 	}
 }
-func (a *app) lessonClick(id int) {
-	switch id {
-	case reset:
-		if (a.cleanupFailed || a.confirm(a.window, "清除当前练习的密码本和消息，回到第一步？")) && a.leaveLesson() {
-			a.clearPage()
-			a.layout()
+func (a *app) stopLesson() bool {
+	if a.lesson == nil {
+		return true
+	}
+	if !a.cleanupFailed && !a.confirm(a.window, "退出练习并清理临时文件？\n练习区里两人的身份、密码本、生成的文件和收发记录都会删除。日常数据不受影响。系统剪贴板不会随之清空。") {
+		return false
+	}
+	if err := a.lesson.Close(); err != nil {
+		a.cleanupFailed = true
+		a.clearPage()
+		a.layout()
+		a.note("未能清理练习目录。请关闭占用文件的程序并重试。", true)
+		return false
+	}
+	a.lesson = nil
+	a.cleanupFailed = false
+	a.players = [2]bookState{}
+	a.who = 0
+	a.practiceRead = false
+	a.restore(a.daily)
+	a.daily = bookState{}
+	a.note("已退出练习，回到日常密码本。", false)
+	return true
+}
+func (a *app) lessonView() {
+	title := "在一台电脑上，练习两人收发"
+	sub := "你将轮流扮演小林和小夏，使用和日常收发相同的按钮、文件选择器和确认步骤。"
+	button := "开始练习"
+	if a.lesson != nil {
+		title = "练习指南"
+		sub = "左下角可以切换身份。练习区内的文件会在退出时清理。"
+		button = "回到我的密码本"
+	}
+	a.header(title, sub)
+	if a.lesson == nil {
+		a.help(hintLesson, 598, 34)
+	} else {
+		a.help(hintLesson, 354, 34)
+	}
+	a.onPaint(func(p painter) {
+		p.card(116, 498)
+		p.shape(255, 137, 690, 139, 15, pale, pale)
+		p.avatar(394, 194, 0)
+		p.avatar(806, 194, 1)
+		p.bookArt(600, 197, a.practiceRead)
+		p.center(316, 240, 156, 26, "小林  /  A", boldFace, ink)
+		p.center(728, 240, 156, 26, "小夏  /  B", boldFace, ink)
+		for i, row := range [][2]string{{"各建一本", "分别取名、选择保存位置和同一份练习材料。小林选 A，小夏选 B。"}, {"当面配对", "分别选择对方的配对文件，核对并粘贴对方的指纹。"}, {"亲手收发", "一方输入文字、加密、复制。切换角色后，另一方粘贴密文并解密。"}} {
+			y := 298 + i*68
+			p.badge(260, y, 39, []string{"01", "02", "03"}[i])
+			p.say(314, y, 110, 28, row[0], boldFace, ink)
+			p.say(426, y, 512, 28, row[1], captionFace, muted)
+			if i != 2 {
+				p.fill(260, y+47, 679, 1, line)
+			}
 		}
+		p.fill(260, 498, 679, 1, line)
+		p.say(260, 514, 451, 26, "仅在本机练习，退出后清理临时文件。", boldFace, ink)
+		p.say(260, 545, 462, 24, "合成材料仅供练习使用。请勿放入任何真实密钥或资料。", captionFace, muted)
+	})
+	a.btn(primary, 755, 526, 187, 45, button, mainButton)
+}
+func (a *app) lessonClick(id int) {
+	if id != primary {
 		return
-	case recover:
-		a.put(messageBox, a.cipher)
-		a.note("已恢复收到的密文，再试一次解密。", false)
-		return
-	case secondary:
+	}
+	if a.lesson != nil {
 		a.navigate(books)
 		return
-	case primary:
-	default:
-		return
 	}
-	t := a.lesson
-	switch a.step {
-	case intro:
-		a.start(operation{"正在建立双方的练习密码本", func(_ [32]byte) outcome { t, err := desktop.NewTutorial(); return outcome{lesson: t, err: err} }, func(r outcome) { a.lesson = r.lesson; a.step = exchange }}, [32]byte{})
-	case exchange:
-		a.start(operation{"正在为两人配对", func(_ [32]byte) outcome { return outcome{err: t.Pair()} }, func(r outcome) { a.step = compose; a.put(messageBox, "周六下午三点，老地方见！") }}, [32]byte{})
-	case compose:
-		msg := a.value(messageBox)
-		if _, err := desktop.TextCost(msg); err != nil {
-			a.note(err.Error(), true)
-			return
+	a.start(operation{"正在准备隔离的练习文件夹", func(_ [32]byte) outcome {
+		l, err := desktop.NewTutorial()
+		return outcome{lesson: l, err: err}
+	}, func(o outcome) {
+		a.daily = a.state()
+		a.lesson = o.lesson
+		a.who = 0
+		for i := range a.players {
+			a.players[i] = bookState{registry: a.lesson.Registry(i)}
 		}
-		a.start(operation{"正在用练习密码本加密", func(_ [32]byte) outcome { v, n, err := t.Encrypt(msg); return outcome{output: v, cost: n, err: err} }, func(r outcome) {
-			a.cipher = r.output
-			a.spent = r.cost
-			a.public = r.output
-			a.step = handoff
-			a.put(messageBox, "")
-			a.put(resultBox, r.output)
-		}}, [32]byte{})
-	case handoff:
-		a.public = ""
-		a.step = readCipher
-		a.put(resultBox, "")
-		a.put(messageBox, a.cipher)
-		a.status = ""
-		a.layout()
-		a.focus(messageBox)
-	case readCipher:
-		msg := a.value(messageBox)
-		if strings.TrimSpace(msg) != a.cipher {
-			a.note("这段密文与刚才发送的不同。点击“恢复密文”，再解密。", true)
-			return
-		}
-		a.start(operation{"正在核验并解密", func(_ [32]byte) outcome {
-			v, dup, err := t.Decrypt(msg)
-			return outcome{output: v, duplicate: dup, err: err}
-		}, func(r outcome) {
-			a.step = complete
-			a.cipher = ""
-			a.put(messageBox, "")
-			a.put(resultBox, r.output)
-		}}, [32]byte{})
-	case complete:
-		a.from = 1 - a.from
-		a.clearPage()
-		a.step = compose
-		a.put(messageBox, "收到，到时见！")
-		a.layout()
-		a.focus(messageBox)
+		a.restore(a.players[0])
+		a.note("练习已开始。请点“新建配对”，亲手建立小林的密码本。", false)
+	}}, [32]byte{})
+}
+func (a *app) practiceHint() string {
+	if a.lesson == nil || a.cleanupFailed {
+		return ""
 	}
+	me, other := people[a.who], people[1-a.who]
+	peer := a.players[1-a.who]
+	prefix := "练习 · " + me + "    "
+	switch a.page {
+	case books:
+		if a.bookPage == newBook {
+			return prefix + "取名，选择当前文件夹，再选“原始文件”里的 " + filepath.Base(a.lesson.Material()) + "。选 " + []string{"A", "B"}[a.who] + "。"
+		}
+		if a.bookPage == binding {
+			if peer.profile.Home == "" {
+				return prefix + "先复制我的指纹，再从左下角切换到" + other + "，为对方新建配对。"
+			}
+			if peer.pending {
+				return prefix + "选对方的 exchange.spkey，粘贴对方指纹，再复制我的指纹，最后确认。"
+			}
+			return prefix + "选择" + other + "的 exchange.spkey，粘贴对方指纹，核对并完成配对。"
+		}
+		if a.profile.Home == "" {
+			return prefix + "点“新建配对”，建立自己的密码本。材料已放在共享区。"
+		}
+		if a.pendingPair {
+			return prefix + "点“继续配对”，核对对方的配对文件与指纹。"
+		}
+		if peer.pending {
+			return prefix + "从左下角切到" + other + "，为对方完成配对。需要时点“本方指纹”再复制。"
+		}
+		if peer.profile.Home != "" {
+			return prefix + "两人都已配对。点“去写消息”输入文字，也可以选择“我已收到”粘贴密文。"
+		}
+	case messages:
+		if a.publicMode {
+			break
+		}
+		if a.receive && a.value(resultBox) != "" {
+			return prefix + "收发成功。你可以切回“我要发送”回复，也可以退出练习。"
+		}
+		if a.receive {
+			return prefix + "粘贴刚复制的整行密文，再点“解密并显示”。"
+		}
+		if a.public != "" {
+			return prefix + "复制密文，切到" + other + "，打开“文字收发”，点“我已收到”并粘贴。"
+		}
+		return prefix + "输入一句话并加密，或选“我已收到”粘贴对方的密文。"
+	}
+	return ""
+}
+
+// Both the preview and the eventual write must run in the selected workspace.
+func (a *app) checkPractice(home string, paths ...string) error {
+	if a.lesson == nil {
+		return nil
+	}
+	return a.lesson.Check(a.who, home, paths...)
 }

@@ -35,3 +35,7 @@ witness
 # Keep private generation bundles, receipts and operator evidence local.
 *.spbundle/
 *.private.*
+*.random
+*.age
+*.agekey
+*.pub

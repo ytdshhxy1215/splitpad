@@ -116,6 +116,7 @@ func (a *app) makePalette() {
 	a.highContrast = ok != 0 && hc.flags&1 != 0
 }
 func (a *app) freeFonts() {
+	a.tipPins.Unpin()
 	for _, v := range a.fonts {
 		releaseFont(v)
 	}
@@ -239,6 +240,20 @@ func (p painter) icon(i, x, y int, fg, bg color) {
 		p.shape(x+3, y+1, 18, 22, 4, bg, fg)
 		p.stroke(fg, 1, x+8, y+2, x+8, y+22)
 		p.stroke(fg, 2, x+12, y+7, x+18, y+7)
+	case keys:
+		p.circle(x+7, y+8, 6, fg)
+		p.circle(x+7, y+8, 4, bg)
+		p.stroke(fg, 2, x+11, y+12, x+21, y+22, x+23, y+20)
+		p.stroke(fg, 2, x+17, y+18, x+20, y+15)
+	case randomFiles:
+		p.shape(x+2, y+2, 20, 20, 6, bg, fg)
+		for _, pos := range [][2]int{{7, 7}, {17, 7}, {12, 12}, {7, 17}, {17, 17}} {
+			p.circle(x+pos[0], y+pos[1], 2, fg)
+		}
+	case pictures:
+		p.shape(x+1, y+3, 22, 18, 4, bg, fg)
+		p.circle(x+8, y+8, 2, fg)
+		p.stroke(fg, 1, x+2, y+18, x+8, y+13, x+11, y+16, x+17, y+10, x+22, y+16)
 	}
 }
 
@@ -256,7 +271,9 @@ func (a *app) button(l uintptr) {
 	p := painter{a, d.dc}
 	w, h := spec.w, spec.h
 	bg, fg, border, base := white, ink, line, white
-	if spec.y < 100 {
+	if spec.x < railW {
+		base = navy
+	} else if spec.y < 100 {
 		base = paper
 	}
 	if spec.kind == navButton {
@@ -273,6 +290,12 @@ func (a *app) button(l uintptr) {
 	}
 	if spec.kind == flatButton {
 		bg, fg, border, base = paper, green, paper, paper
+	}
+	if spec.kind == helpButton {
+		bg, fg, border = tint, green, tint
+		if spec.y < 100 {
+			base = paper
+		}
 	}
 	if spec.kind == chosenButton {
 		bg, fg, border = tint, green, green
@@ -294,10 +317,17 @@ func (a *app) button(l uintptr) {
 		}
 	}
 	fillRect.Call(p.dc, uintptr(unsafe.Pointer(&d.rect)), p.solid(base))
-	p.shape(0, 0, w-1, h-1, 8, bg, border)
+	radius := 8
+	if spec.kind == helpButton {
+		radius = -1
+	}
+	p.shape(0, 0, w-1, h-1, radius, bg, border)
 	if spec.kind == navButton {
 		p.icon(id-navStart, 12, (h-24)/2, fg, bg)
 		p.say(49, 0, w-51, h, spec.label, boldFace, fg)
+		if id-navStart == a.page {
+			p.shape(0, 9, 3, h-18, 2, mint, mint)
+		}
 	} else {
 		p.center(2, 0, w-4, h, spec.label, boldFace, fg)
 	}

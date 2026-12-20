@@ -75,6 +75,9 @@ func materialSource(source string) (string, []byte, error) {
 	}
 	if info.Mode().IsRegular() {
 		name := strings.ToLower(strings.TrimRight(filepath.Base(source), " ."))
+		if strings.HasSuffix(name, ".random") {
+			return "", nil, errors.New("system .random files are not physical pad material")
+		}
 		if name == bundleData || name == sourceName {
 			return "", nil, errors.New("supply the whole bundle directory, not an internal file")
 		}

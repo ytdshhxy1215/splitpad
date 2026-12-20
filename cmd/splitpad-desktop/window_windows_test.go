@@ -32,7 +32,7 @@ func testApp(t *testing.T) (*app, string) {
 func tap(t *testing.T, a *app, id int) {
 	t.Helper()
 	if _, ok := a.visible[id]; !ok {
-		t.Fatalf("control %d is not present on page %d step %d: %s", id, a.page, a.step, a.status)
+		t.Fatalf("control %d is not present on page %d section %d: %s", id, a.page, a.bookPage, a.status)
 	}
 	send(a.controls[id], 0xf5, 0, 0) // BM_CLICK: button sends the real parent notification
 }
@@ -59,67 +59,155 @@ func press(t *testing.T, a *app, id int) {
 
 func TestWindowTutorial(t *testing.T) {
 	a, root := testApp(t)
-	if a.page != learn || a.step != intro {
-		t.Fatal("must start in a no-setup exercise")
+	if a.page != learn || a.lesson != nil {
+		t.Fatal("unexpected initial mode")
 	}
 	tap(t, a, primary)
-	tap(t, a, navStart+books)
+	tap(t, a, navStart+files)
 	if !a.busy || a.page != learn {
-		t.Fatal("allowed navigation while busy")
+		t.Fatal("navigation while creating workspace")
 	}
 	settle(t, a)
-	if a.step != exchange || a.lesson == nil {
-		t.Fatal(a.status)
+	if a.lesson == nil || a.page != books || a.profile.Home != "" {
+		t.Fatal("entering practice created a book", a.status)
 	}
-	press(t, a, primary)
-	if a.step != compose || a.value(messageBox) == "" {
-		t.Fatal("expected editable example")
+	l := a.lesson
+	dir := filepath.Dir(l.Shared())
+	var copied string
+	a.copy = func(_ hwnd, v string) error {
+		if !validPublicClipboard(v) {
+			t.Fatal("copying non-public value")
+		}
+		copied = v
+		return nil
+	}
+	a.pick = func(_ hwnd, spec pickSpec) (string, error) {
+		if spec.folder && spec.start == l.Home(a.who) {
+			return spec.start, nil
+		}
+		if spec.start == l.Shared() {
+			return l.Material(), nil
+		}
+		if spec.start == a.players[1-a.who].profile.Home && spec.start != "" {
+			return filepath.Join(spec.start, station.ExchangeName), nil
+		}
+		t.Fatalf("wrong initial directory %v", spec)
+		return "", nil
+	}
+	for who := range 2 {
+		if a.who != who || a.registry != l.Registry(who) {
+			t.Fatal("wrong active user")
+		}
+		press(t, a, bookNew)
+		if a.bookPage != newBook || a.profile.Home != "" || a.role != "" || a.value(inputEdit) != "" || a.value(homeEdit) != "" {
+			t.Fatal("skipped new-book form")
+		}
+		setText(a.controls[nameEdit], people[who])
+		press(t, a, chooseParent)
+		press(t, a, chooseInput)
+		press(t, a, roleB-who)
+		tap(t, a, primary)
+		settle(t, a)
+		if !a.failed || a.bookPage != newBook || a.profile.Home != "" {
+			t.Fatal("wrong practice role registered the only pad")
+		}
+		press(t, a, roleA+who)
+		a.confirm = func(hwnd, string) bool { return false }
+		press(t, a, primary)
+		entries, err := os.ReadDir(l.Home(who))
+		if err != nil || len(entries) != 0 || a.bookPage != newBook {
+			t.Fatal("cancelling init wrote state")
+		}
+		a.confirm = func(hwnd, string) bool { return true }
+		press(t, a, primary)
+		if !a.pendingPair || a.bookPage != binding || a.value(inputEdit) != "" || a.value(fpEdit) != "" {
+			t.Fatal("auto-pair or auto-entered exchange")
+		}
+		if who == 0 {
+			press(t, a, copyFP)
+			press(t, a, asXia)
+		}
+	}
+	for _, who := range []int{1, 0} {
+		if who != a.who || copied != a.players[1-who].localFP {
+			t.Fatal("wrong copied fingerprint")
+		}
+		press(t, a, chooseInput)
+		setText(a.controls[fpEdit], copied)
+		press(t, a, copyFP)
+		a.confirm = func(hwnd, string) bool { return false }
+		press(t, a, primary)
+		if !a.pendingPair || a.bookPage != binding {
+			t.Fatal("pairing did not require confirmation")
+		}
+		a.confirm = func(hwnd, string) bool { return true }
+		press(t, a, primary)
+		if a.pendingPair || a.bookPage != overview {
+			t.Fatal("pairing incomplete")
+		}
+		if who == 1 {
+			press(t, a, asLin)
+		}
 	}
 	for i, msg := range []string{"周六见！🙂\r\n这是第二行。", "好的，到时见。"} {
+		press(t, a, navStart+messages)
 		if i == 1 {
-			press(t, a, primary)
+			press(t, a, modeSend)
 		}
-		if a.from != i || a.step != compose {
-			t.Fatal("wrong active sender")
+		if a.value(messageBox) != "" || a.who != i {
+			t.Fatal("automatic message")
 		}
 		setText(a.controls[messageBox], msg)
+		a.confirm = func(hwnd, string) bool { return false }
 		press(t, a, primary)
-		if a.step != handoff || !strings.HasPrefix(a.cipher, "Splitpad:") || a.value(resultBox) != a.cipher || a.value(messageBox) != "" {
-			t.Fatal("cipher handoff")
+		if a.profile.Inspect().Used != 0 || a.public != "" {
+			t.Fatal("spent on cancellation")
 		}
+		a.confirm = func(hwnd, string) bool { return true }
 		press(t, a, primary)
-		if a.step != readCipher || a.value(messageBox) != a.cipher {
-			t.Fatal("did not transfer ciphertext")
+		cipher := a.value(resultBox)
+		if !strings.HasPrefix(cipher, "Splitpad:") || copied == cipher {
+			t.Fatal("no ciphertext or auto copy")
+		}
+		press(t, a, copyResult)
+		press(t, a, asXia-i)
+		press(t, a, navStart+messages)
+		press(t, a, modeReceive)
+		if copied != cipher || a.value(messageBox) != "" || a.value(resultBox) != "" {
+			t.Fatal("automatic handoff or stale draft")
 		}
 		setText(a.controls[messageBox], "damaged")
 		tap(t, a, primary)
 		settle(t, a)
-		if !a.failed || a.step != readCipher || a.value(resultBox) != "" {
-			t.Fatal("invalid input revealed content")
+		if !a.failed || a.value(resultBox) != "" {
+			t.Fatal("invalid input disclosed content")
 		}
-		press(t, a, recover)
+		setText(a.controls[messageBox], copied)
+		a.confirm = func(hwnd, string) bool { return false }
 		press(t, a, primary)
-		if a.step != complete || a.value(resultBox) != msg || a.public != "" {
-			t.Fatal("decrypted text did not match")
+		if a.value(resultBox) != "" {
+			t.Fatal("cancelled decryption showed result")
+		}
+		a.confirm = func(hwnd, string) bool { return true }
+		press(t, a, primary)
+		if a.value(resultBox) != msg || a.public != "" {
+			t.Fatal("wrong recipient or plaintext")
 		}
 	}
-	press(t, a, reset)
-	if a.step != intro || a.lesson != nil || a.cipher != "" || a.value(resultBox) != "" {
-		t.Fatal("reset left data")
-	}
-	press(t, a, primary)
 	a.confirm = func(hwnd, string) bool { return false }
-	press(t, a, navStart+files)
-	if a.page != learn || a.lesson == nil {
-		t.Fatal("cancelled departure destroyed exercise")
+	press(t, a, reset)
+	if a.lesson != l || a.value(resultBox) == "" {
+		t.Fatal("cancelled exit lost lesson")
 	}
 	a.confirm = func(hwnd, string) bool { return true }
-	press(t, a, navStart+messages)
-	if a.lesson != nil || a.page != messages || a.profile.Home != "" {
-		t.Fatal("practice mixed with normal profile")
+	press(t, a, reset)
+	if a.lesson != nil || a.value(resultBox) != "" || a.profile.Home != "" || a.registry != filepath.Join(root, "registry") {
+		t.Fatal("did not restore daily state")
 	}
-	if _, err := os.Stat(filepath.Join(root, "registry")); !os.IsNotExist(err) {
-		t.Fatal("exercise wrote normal ledger")
+	for _, path := range []string{dir, a.registry} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Fatal("practice leaked files", path)
+		}
 	}
 }
 
@@ -289,13 +377,27 @@ func TestWindowFirstBookPreservesDraftAndPracticeIsolation(t *testing.T) {
 		t.Fatal("opening a first book lost pending text")
 	}
 	press(t, a, navStart+learn)
-	for range 5 {
-		press(t, a, primary)
+	press(t, a, primary)
+	if a.lesson == nil || a.registry == sender.Registry || a.profile.Home != "" {
+		t.Fatal("daily context still active")
 	}
-	if a.step != complete {
-		t.Fatal("tutorial incomplete")
+	a.pick = func(hwnd, pickSpec) (string, error) { return sender.Home, nil }
+	tap(t, a, bookOpen)
+	settle(t, a)
+	if !a.failed || a.profile.Home != "" {
+		t.Fatal("opened real book from practice")
 	}
-	press(t, a, secondary)
+	press(t, a, navStart+randomFiles)
+	setText(a.controls[outputEdit], filepath.Join(root, "real.random"))
+	tap(t, a, primary)
+	settle(t, a)
+	if !a.failed {
+		t.Fatal("wrote random data outside exercise")
+	}
+	if _, err := os.Stat(filepath.Join(root, "real.random")); !os.IsNotExist(err) {
+		t.Fatal("practice write escaped")
+	}
+	press(t, a, reset)
 	if a.profile != sender || a.page != books || a.lesson != nil || sender.Inspect().Used != 0 {
 		t.Fatal("tutorial changed existing profile")
 	}

@@ -1,8 +1,63 @@
 # Splitpad · 双人离线密码本工具箱
 
-Go 实验项目，目标是在可信线下交换后，通过任意载体传递自描述的加密文件。无服务器、无时间同步。**未经独立安全审计，不用于真实敏感通信。**
+在可信环境下交换一份原始随机卷和两份机密交换件，之后用普通文件传递消息。不需要服务器、双方同时在线、时间同步或已读确认。项目采用 [MIT](LICENSE) 许可证，以 Go 实现。
 
-- [设计基线与安全边界](docs/DESIGN.md)
-- [第一阶段施工与验收](docs/PHASE1.md)
+> **实验原型，不用于真实敏感通信。** SP01 是自定义组合，未经过独立密码学审查。当前仅导入外部材料，不验证物理熵；没有前向保密、后量子签名、设备恢复或存储加密。示例中的临时数据不具备物理熵资格。
 
-采用 MIT 许可证。不接受任何真实密码本、交换件、私钥、聊天记录或其他个人数据作为贡献或故障样本。
+[技术基线](docs/DESIGN.md) · [第一阶段施工与验收](docs/PHASE1.md) · [本地文件与故障处置](docs/OPERATIONS.md)
+
+## 先试演示
+
+需要 Go 1.26.5 或相容的新版本。首次构建会下载依赖；构建后的程序不访问网络。请在仓库根目录执行：
+
+```sh
+go run ./cmd/splitpad demo
+```
+
+演示只用隔离的临时目录、合成材料和两个临时身份，退出时清理；不接触日常站点或账本。Alice 发两次，Bob 先读第 2 条、再读第 1 条、重读第 2 条，最后 Alice 收到回复。应看到 `duplicate=true` 一次，以及 `A: used=512 / 32768 bytes` 和 `B: used=256 / 32768 bytes`。重复打开没有消耗发送余额。
+
+## 双站点文件命令
+
+以下是联调顺序，**示例文件名不是仓库附件**。请在两个受保护的本地目录中使用全新的非敏感测试材料，不要在 Git 目录、云盘或网络共享目录内操作。双方各有同一份 `fresh.spad`；原始卷必须为偶数长度、至少 512 字节、两个半区不同。满足这些格式条件并不代表随机性合格。
+
+1. 两端各自在仓库构建 CLI，再将可执行文件放到各自的本地工作目录。Windows 用 `go build -o splitpad.exe ./cmd/splitpad`，在 PowerShell 中将下列 `./splitpad` 写成 `.\splitpad.exe`。Linux / macOS 用 `go build -o splitpad ./cmd/splitpad`。
+2. 各自只初始化一次。A 执行第一行、B 执行第二行。`-home` 必须是不存在的新目录。
+
+```sh
+./splitpad init -home alice -role A -pad fresh.spad
+./splitpad init -home bob   -role B -pad fresh.spad
+```
+
+3. 当面核对双方屏幕输出的 `fingerprint`。通过**保密且可信**的物理渠道，将 `alice/exchange.spkey` 交给 B 并命名为 `from-alice.spkey`，B 对称操作。交换件含该方向的对称秘密，不是公开证书。不要交换 `identity.key`、整个站点目录或消费账本。以下占位符替换为对方屏幕上的完整 64 位十六进制指纹。
+
+```sh
+./splitpad link -home alice -peer from-bob.spkey   -fingerprint B_FINGERPRINT
+./splitpad link -home bob   -peer from-alice.spkey -fingerprint A_FINGERPRINT
+```
+
+4. 两边都成功后，A 将已有的 `note.txt` 封装。只有 `note.spmsg` 可交给外部渠道。B 收到后运行 `open`；再次打开要选新的输出名。反方向互换站点名即可。
+
+```sh
+./splitpad status -home alice
+./splitpad seal -home alice -in note.txt -out note.spmsg
+./splitpad open -home bob -in note.spmsg -out received.txt
+./splitpad open -home bob -in note.spmsg -out another-copy.txt
+```
+
+单封输入上限 **8 MiB**，内层大小向上取整到 256 字节，发送开销为 `ceil((输入字节数 + 68) / 256) × 256`，信封另有 94 字节。不会覆盖已有输出；重发请复制已生成的密文。余额不足、账本异常或已冻结都不允许自动降级。
+
+## 限制与开发检查
+
+- A 和 B 各占一半，每个方向只有一个发送站点。消费分配先提交，失败不回收。局部账本不一致时拒绝继续；所有文件一起回滚无法由本机自行识别。**不要通过删除状态、改目录、复制站点或重新登记旧材料恢复发送。**
+- 交换件、原始卷和站点文件以未加密形式存放，请使用账号独占的本地文件夹。临时文件与最终输出要求本地硬链接支持。诊断信息也可能敏感，请勿直接公开。
+- 第一批没有硬件熵生成、多设备、时间片、分卷切换、MLS、群聊或聊天客户端。物理熵适配和大文件流式支持见施工计划。
+
+```sh
+go mod verify
+go vet ./...
+go test -count=1 ./...
+# 仅在支持 race 的构建环境执行（例如装有 GCC 的 Linux）
+go test -race -count=1 ./...
+```
+
+只提交合成测试用例和不含个人信息的报告，不提交真实材料、私钥、交换件、账本、信封或聊天记录。

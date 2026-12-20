@@ -23,12 +23,13 @@ Go 1.26，模块 `github.com/ytdshhxy1215/splitpad`。每个站点只绑定一�
 type Store struct { Path string; Binding [32]byte; Capacity uint64 }
 func (s Store) Create() error
 func (s Store) Used() (uint64,error)
+func (s Store) Status() (used uint64,frozen bool,err error)
 func (s Store) Reserve(n uint64) (offset uint64, err error)
 func (s Store) Observe(offset,n uint64, envelopeHash [32]byte) (duplicate bool,err error)
-// errors.Is: ErrOverlap（不同已认证信封区间重叠），ErrExhausted（容量不足）
+// errors.Is: ErrOverlap（不同已认证信封区间重叠），ErrExhausted（容量不足），ErrFrozen（冲突后停发）
 ```
 
-`Path` 是专用账本目录，父目录预先存在。只有 `Create` 可独占新建；不覆盖旧目录，不以空记录代替丢失的数据库。`Binding` 为本地私有配对绑定值，`Capacity` 为单向半区大小。事务后端 bbolt、跨进程互斥、同步提交、不启用 NoSync。建议独立持久化发送高水位副本，局部回滚/写入中断造成不一致时拒绝消费。`Reserve` 零长度拒绝；`Observe` 仅处理已通过全部验证的入站消息，使用相对半区位置、长度和整封 SHA-256，不向网络公开。相同区间+摘要重复返回 true，不同的重叠返回 ErrOverlap。所有方法失败时结果不得交付使用。
+`Path` 是专用账本目录，父目录预先存在。只有 `Create` 可独占新建；不覆盖旧目录，不以空记录代替丢失的数据库。`Binding` 为本地私有配对绑定值，`Capacity` 为单向半区大小。事务后端 bbolt、跨进程互斥、同步提交、不启用 NoSync。独立持久化发送高水位副本，局部回滚/写入中断造成不一致时拒绝消费。`Reserve` 零长度拒绝；`Observe` 仅处理已通过全部验证的入站消息，使用相对半区位置、长度和整封 SHA-256，不向网络公开。相同区间+摘要重复返回 true，不同的重叠必须先同步保存首次冲突及冻结状态再返回 ErrOverlap。冻结后仍允许历史重读，禁止新分配。所有方法失败时结果不得交付使用。
 
 ### internal/wire
 
@@ -50,8 +51,22 @@ func (e Endpoint) Open(pad io.ReaderAt, envelope []byte) (Message,error)
 
 ## 本批必测
 
-- [ ] 独占创建，重复创建/缺失/错误绑定拒绝；并发分配唯一、持久化、边界与溢出；分配后失败不回收。
-- [ ] 双向半区、空消息、填充分界、上限、错误密钥/材料/签名/信封拒绝；失败不交付内容。
-- [ ] 双端独立配对，错误角色或材料拒绝；重复登记保护；乱序和重复打开；不同有效信封的重叠报告；无账本不得继续发送。
-- [ ] `go test ./...`、`go vet ./...`、`go mod verify`、`gofmt`、CLI 冒烟验证、检查公开文件清单。实机不可用时区分交叉编译与实机运行，race 由支持的平台执行。
-- [ ] 测试与审查子智能体对同一最终代码无阻塞意见。当前安全范围是功能正确性和防误用工程，不等于正式密码学审计。
+- [x] 独占创建，重复创建/缺失/错误绑定拒绝；并发分配唯一、持久化、边界与溢出；分配后失败不回收。
+- [x] 双向半区、空消息、填充分界、上限、错误密钥/材料/签名/信封拒绝；失败不交付内容。
+- [x] 双端独立配对，错误角色或材料拒绝；重复登记保护；乱序和重复打开；不同有效信封的重叠报告；无账本不得继续发送。
+- [x] `go test ./...`、`go vet ./...`、`go mod verify`、`gofmt`、CLI 冒烟验证、检查公开文件清单。实机不可用时区分交叉编译与实机运行，race 由支持的平台执行。
+- [x] 测试与审查子智能体对同一最终代码无阻塞意见。当前安全范围是功能正确性和防误用工程，不等于正式密码学审计。
+
+## 批次 01 本地验收记录
+
+冻结的代码与测试提交：`42bf721c22903b073d325dc2447e9d4c0e5a1edd`。本记录为后补文档，无业务代码变动。独立测试与只读工程复核均由不同的子智能体完成；没有人类专家审计或安全认证。远程平台结果以本批合并记录和 Actions 为准。
+
+| 项目 | 结果 |
+| --- | --- |
+| 独立功能测试 | PASS。Windows/amd64、Go 1.26.5，`go test -mod=readonly -count=1 ./...`，4 个包 25 个顶层用例。含 3 个独立进程并发、单侧状态还原、签名验证、乱序、重复读取、额度边界和 CLI。 |
+| 静态与依赖检查 | `go vet ./...`、`go mod verify`、`go mod tidy -diff`、`gofmt -l cmd internal`、`git diff --check` 通过。 |
+| 跨平台复核 | WSL Ubuntu/Linux amd64 的 `go test -race -count=1 ./...`、`go vet ./...`、演示通过。Darwin amd64、arm64 本地仅交叉构建。 |
+| 只读工程复核 | 初审 BLOCK，二次 PASS。B01：已验证重叠必须持久冻结，保留历史，见 `TestOverlapFreezesAcrossReopen` 和 `TestConflictStopsPairedSite`。B02：先认证及确认方向与边界，再访问整卷，见 `TestAuthenticationBeforeMaterialAccess`。 |
+| 交付物 | 运行 `go run ./cmd/splitpad demo` 验证双向、乱序、重复打开。公开树不含真实秘密、实际站点、信封、账本或二进制。 |
+
+明确未验证：物理熵质量、真实断电及硬件持久性、整套状态防回滚、正式密码学安全性、超过单封上限的大文件。详见 [故障处置和实机边界](OPERATIONS.md)。

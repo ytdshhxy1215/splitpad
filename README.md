@@ -4,7 +4,7 @@
 
 > **实验原型，不用于真实敏感通信。** SP01 和 SP02 是自定义组合，未经过独立密码学审查。支持外部导入和有审核前提的 Intel RDSEED 采集，不认证物理熵；没有前向保密、后量子签名、设备恢复或存储加密。示例中的临时数据不具备物理熵资格。
 
-[大文件与消耗预览](docs/STREAMING.md) · [采样、履历与多卷操作](docs/MATERIALS.md) · [技术基线](docs/DESIGN.md) · [第一阶段施工与验收](docs/PHASE1.md) · [本地文件与故障处置](docs/OPERATIONS.md)
+[只读检查与故障演练](docs/REHEARSAL.md) · [大文件与消耗预览](docs/STREAMING.md) · [采样、履历与多卷操作](docs/MATERIALS.md) · [技术基线](docs/DESIGN.md) · [第一阶段施工与验收](docs/PHASE1.md) · [本地文件与故障处置](docs/OPERATIONS.md)
 
 ## 先试演示
 
@@ -55,6 +55,15 @@ go run ./cmd/splitpad benchmark -bytes 4194304
 ```
 
 小文件（≤8 MiB）默认 SP01，消耗 `ceil((输入字节数 + 68) / 256) × 256`，信封另有 94 字节。较大文件自动使用 SP02，按 `输入字节数 + 72` 向上取整到 256 的倍数，一次预留。小文件也可在 `plan` 和 `seal` 两条命令中都加 `-stream`。`open` 自动识别两种格式。不会覆盖已有输出；重发请复制已生成的密文。余额不足、账本异常或已冻结都不允许自动降级。
+
+## 只读检查
+
+```sh
+./splitpad check -home bob -json
+./splitpad verify -home bob -in note.spmsg
+```
+
+`check` 核对站点、卷和账本，不尝试修复。`verify` 只认证入站文件，不交付明文或登记区间，不判断是否重放。真正接收用 `open`。见 [状态字段与故障演练](docs/REHEARSAL.md)。
 
 ## 载体与预览
 

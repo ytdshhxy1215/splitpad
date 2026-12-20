@@ -80,9 +80,15 @@ func (p Profile) Open(envelope []byte, historyOnly bool) (Receipt, error) {
 	if err != nil {
 		return Receipt{}, err
 	}
+	return s.accept(m, sha256.Sum256(envelope), historyOnly)
+}
+
+// Both formats share one inbound history and one send freeze per volume.
+func (s *session) accept(m wire.Message, digest [32]byte, historyOnly bool) (Receipt, error) {
+	var err error
 	r := Receipt{ID: m.ID, Data: m.Data}
 	if !historyOnly {
-		r.Duplicate, err = s.ledger.Observe(m.Offset, m.Length, sha256.Sum256(envelope))
+		r.Duplicate, err = s.ledger.Observe(m.Offset, m.Length, digest)
 		if err != nil {
 			clear(m.Data)
 			return Receipt{}, fmt.Errorf("receive history rejected delivery: %w", ledgerError(err))

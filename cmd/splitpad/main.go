@@ -26,6 +26,8 @@ const usage = `Splitpad · 双人离线文件实验 / SP01 + SP02 (experimental)
   splitpad init   -home DIR -role A|B -pad RAW_OR_BUNDLE
   splitpad link   -home DIR -peer EXCHANGE -fingerprint HEX
   splitpad status -home DIR
+  splitpad check  -home DIR [-json]
+  splitpad verify -home DIR -in FILE.spmsg
   splitpad plan   -home DIR -in FILE [-stream] [-json]
   splitpad seal   -home DIR -in FILE -out NEW.spmsg [-stream]
   splitpad open   -home DIR -in FILE.spmsg -out NEW [-history-only]
@@ -58,7 +60,7 @@ func main() {
 	args := os.Args[1:]
 	var root string
 	var err error
-	if len(args) > 0 && args[0] != "demo" && !help(args[0]) && !hardwareCommand(args[0]) && !carrierCommand(args[0]) {
+	if len(args) > 0 && args[0] != "demo" && args[0] != "verify" && !help(args[0]) && !hardwareCommand(args[0]) && !carrierCommand(args[0]) {
 		root, err = registry()
 	}
 	if err == nil {
@@ -125,6 +127,10 @@ func run(args []string, root string, out io.Writer) error {
 		if cmd == "open" {
 			flags.BoolVar(&historical, "history-only", false, "explicit historical read: skip receive history, still authenticate")
 		}
+	case "verify":
+		singleString(flags, &in, "in", "historical envelope to authenticate without output or replay checks")
+	case "check":
+		flags.BoolVar(&asJSON, "json", false, "report a redacted profile inspection")
 	case "status", "volumes":
 	case "retire":
 		flags.BoolVar(&confirm, "confirm-retire", false, "permanently consume this volume's remaining local send capacity")
@@ -147,6 +153,13 @@ func run(args []string, root string, out io.Writer) error {
 	}
 	p.Volume = id
 	switch cmd {
+	case "verify":
+		if in == "" {
+			return errors.New("verify requires -in FILE")
+		}
+		return verifyHistory(p, in, out)
+	case "check":
+		return checkProfile(p, asJSON, out)
 	case "init":
 		if len(role) != 1 || pad == "" {
 			return errors.New("init requires -role A|B and -pad RAW")

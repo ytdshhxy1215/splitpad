@@ -34,3 +34,9 @@ jobs:
           test -z "$(gofmt -l cmd internal)"
           go mod tidy -diff
           go test -mod=readonly -race -count=1 ./...
+      - name: Stream 128 MiB through two disposable sites
+        if: runner.os == 'Linux'
+        env:
+          SPLITPAD_LARGE_TEST: '1'
+          GOMEMLIMIT: 48MiB
+        run: go test -mod=readonly -count=1 -timeout=180s -run '^TestLargeFileRehearsal$' ./internal/station

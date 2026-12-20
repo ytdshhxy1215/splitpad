@@ -40,3 +40,6 @@ jobs:
           SPLITPAD_LARGE_TEST: '1'
           GOMEMLIMIT: 48MiB
         run: go test -mod=readonly -count=1 -timeout=180s -run '^TestLargeFileRehearsal$' ./internal/station
+      - name: Build offline Windows front end
+        if: runner.os == 'Windows'
+        run: go build -mod=readonly -trimpath -ldflags=-H=windowsgui -o "$env:RUNNER_TEMP\splitpad-desktop.exe" ./cmd/splitpad-desktop

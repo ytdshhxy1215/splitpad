@@ -8,9 +8,9 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 
+	"github.com/ytdshhxy1215/splitpad/internal/localstate"
 	"github.com/ytdshhxy1215/splitpad/internal/station"
 )
 
@@ -25,6 +25,7 @@ const usage = `Splitpad · 双人离线文件实验 / SP01 + SP02 (experimental)
   以下命令均支持 [-volume N]，默认 0：
   splitpad init   -home DIR -role A|B -pad RAW_OR_BUNDLE
   splitpad link   -home DIR -peer EXCHANGE -fingerprint HEX
+  splitpad fingerprint -home DIR
   splitpad status -home DIR
   splitpad check  -home DIR [-json]
   splitpad verify -home DIR -in FILE.spmsg
@@ -41,27 +42,12 @@ const usage = `Splitpad · 双人离线文件实验 / SP01 + SP02 (experimental)
 只支持一个站点一个对方。≤8 MiB 默认 SP01；更大文件自动用 SP02。未验证物理熵，不承诺前向保密。
 未经独立审查，不用于敏感通信。禁止重置账本、克隆发送站点或复用旧材料。`
 
-func registry() (string, error) {
-	var root string
-	var err error
-	if runtime.GOOS == "windows" {
-		// Do not put the one-writer registry in a roaming profile.
-		root = os.Getenv("LOCALAPPDATA")
-	} else {
-		root, err = os.UserConfigDir()
-	}
-	if err != nil || !filepath.IsAbs(root) {
-		return "", errors.New("no absolute local configuration directory")
-	}
-	return filepath.Join(root, "splitpad", "ledger-v1"), nil
-}
-
 func main() {
 	args := os.Args[1:]
 	var root string
 	var err error
 	if len(args) > 0 && args[0] != "demo" && args[0] != "verify" && !help(args[0]) && !hardwareCommand(args[0]) && !carrierCommand(args[0]) {
-		root, err = registry()
+		root, err = localstate.Registry()
 	}
 	if err == nil {
 		err = run(args, root, os.Stdout)
@@ -131,7 +117,7 @@ func run(args []string, root string, out io.Writer) error {
 		singleString(flags, &in, "in", "historical envelope to authenticate without output or replay checks")
 	case "check":
 		flags.BoolVar(&asJSON, "json", false, "report a redacted profile inspection")
-	case "status", "volumes":
+	case "status", "volumes", "fingerprint":
 	case "retire":
 		flags.BoolVar(&confirm, "confirm-retire", false, "permanently consume this volume's remaining local send capacity")
 	default:
@@ -153,6 +139,13 @@ func run(args []string, root string, out io.Writer) error {
 	}
 	p.Volume = id
 	switch cmd {
+	case "fingerprint":
+		fp, err := p.LocalFingerprint()
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "fingerprint=%s\n", fp)
+		return err
 	case "verify":
 		if in == "" {
 			return errors.New("verify requires -in FILE")

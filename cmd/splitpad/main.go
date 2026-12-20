@@ -1,0 +1,187 @@
+// Command splitpad is an experimental offline file tool, not a chat service.
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+
+	"github.com/ytdshhxy1215/splitpad/internal/station"
+	"github.com/ytdshhxy1215/splitpad/internal/wire"
+)
+
+const usage = `Splitpad · 双人离线文件实验 / SP01 (experimental)
+
+  splitpad demo
+  splitpad init   -home DIR -role A|B -pad RAW
+  splitpad link   -home DIR -peer EXCHANGE -fingerprint HEX
+  splitpad status -home DIR
+  splitpad seal   -home DIR -in FILE -out NEW.spmsg
+  splitpad open   -home DIR -in FILE.spmsg -out NEW [-history-only]
+
+只在可信离线渠道传递原始卷和 exchange.spkey；两者都是秘密。
+只支持一个站点一个对方。单封上限 8 MiB。未验证物理熵，不承诺前向保密。
+未经独立审查，不用于敏感通信。禁止重置账本、克隆发送站点或复用旧材料。`
+
+func registry() (string, error) {
+	var root string
+	var err error
+	if runtime.GOOS == "windows" {
+		// Do not put the one-writer registry in a roaming profile.
+		root = os.Getenv("LOCALAPPDATA")
+	} else {
+		root, err = os.UserConfigDir()
+	}
+	if err != nil || !filepath.IsAbs(root) {
+		return "", errors.New("no absolute local configuration directory")
+	}
+	return filepath.Join(root, "splitpad", "ledger-v1"), nil
+}
+
+func main() {
+	args := os.Args[1:]
+	var root string
+	var err error
+	if len(args) > 0 && args[0] != "demo" && !help(args[0]) {
+		root, err = registry()
+	}
+	if err == nil {
+		err = run(args, root, os.Stdout)
+	}
+	if err != nil && !errors.Is(err, flag.ErrHelp) {
+		fmt.Fprintln(os.Stderr, "splitpad:", err)
+		os.Exit(1)
+	}
+}
+
+func help(s string) bool { return s == "help" || s == "-h" || s == "--help" }
+
+func run(args []string, root string, out io.Writer) error {
+	if len(args) == 0 || help(args[0]) {
+		fmt.Fprintln(out, usage)
+		return nil
+	}
+	if args[0] == "demo" {
+		if len(args) != 1 {
+			return errors.New("demo takes no arguments")
+		}
+		return demo(out)
+	}
+	cmd := args[0]
+	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	flags.SetOutput(out)
+	var home, role, pad, peer, fp, in, dest string
+	var historical bool
+	flags.StringVar(&home, "home", "", "local profile directory")
+	switch cmd {
+	case "init":
+		flags.StringVar(&role, "role", "", "offline-agreed A or B")
+		flags.StringVar(&pad, "pad", "", "fresh, confidential external material (source unverified)")
+	case "link":
+		flags.StringVar(&peer, "peer", "", "peer's confidential exchange.spkey")
+		flags.StringVar(&fp, "fingerprint", "", "peer's public fingerprint verified in person")
+	case "open", "seal":
+		flags.StringVar(&in, "in", "", "input file")
+		flags.StringVar(&dest, "out", "", "new output file, never overwritten")
+		if cmd == "open" {
+			flags.BoolVar(&historical, "history-only", false, "explicit historical read: skip receive history, still authenticate")
+		}
+	case "status":
+	default:
+		return fmt.Errorf("unknown command %q; use splitpad help", cmd)
+	}
+	if err := flags.Parse(args[1:]); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 || home == "" {
+		return errors.New("expected -home DIR and named options only")
+	}
+	p := station.Profile{Home: home, Registry: root}
+	switch cmd {
+	case "init":
+		if len(role) != 1 || pad == "" {
+			return errors.New("init requires -role A|B and -pad RAW")
+		}
+		own, err := p.Init(role[0], pad)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "role=%s\nfingerprint=%s\nexchange=%s\n", role, own, filepath.Join(home, station.ExchangeName))
+		fmt.Fprintln(out, "交换件含密钥，必须保密并当面核验。材料来源未验证。")
+	case "link":
+		if peer == "" || fp == "" {
+			return errors.New("link requires -peer EXCHANGE and -fingerprint HEX")
+		}
+		if err := p.Link(peer, strings.ToLower(fp)); err != nil {
+			return err
+		}
+		fmt.Fprintln(out, "配对已固定。仅在双方均完成配对后开始使用。")
+	case "status":
+		st, err := p.Status()
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "role=%c\npeer=%s\nused=%d\ncapacity=%d\nremaining=%d\n", st.Role, st.PeerFingerprint, st.Used, st.Capacity, st.Capacity-st.Used)
+		fmt.Fprintf(out, "frozen=%t\n", st.Frozen)
+		fmt.Fprintln(out, "SP01: OTP + XChaCha20-Poly1305 + Ed25519。熵未验证；不提供前向保密或后量子签名。")
+	case "seal", "open":
+		if in == "" || dest == "" {
+			return errors.New("both -in FILE and -out NEW are required")
+		}
+		if err := station.CheckOutput(dest); err != nil {
+			return err
+		}
+		if cmd == "seal" {
+			return sealFile(p, in, dest, out)
+		}
+		return openFile(p, in, dest, historical, out)
+	}
+	return nil
+}
+
+func sealFile(p station.Profile, in, dest string, out io.Writer) error {
+	data, err := station.ReadBounded(in, wire.MaxContent)
+	if err != nil {
+		return err
+	}
+	defer clear(data)
+	msg, n, err := p.Seal(data)
+	if err == nil {
+		err = station.Publish(dest, msg)
+	}
+	if err != nil {
+		if n > 0 {
+			return fmt.Errorf("reserved %d bytes permanently; delivery failed: %w", n, err)
+		}
+		return err
+	}
+	fmt.Fprintf(out, "sealed=%d bytes; consumed=%d bytes; entropy=unverified\n", len(msg), n)
+	return nil
+}
+
+func openFile(p station.Profile, in, dest string, historical bool, out io.Writer) error {
+	msg, err := station.ReadBounded(in, wire.MaxEnvelope)
+	if err != nil {
+		return err
+	}
+	receipt, err := p.Open(msg, historical)
+	if err != nil {
+		return err
+	}
+	defer clear(receipt.Data)
+	if err := station.Publish(dest, receipt.Data); err != nil {
+		return err
+	}
+	if !receipt.Checked {
+		fmt.Fprintln(out, "警告：仅历史读取，未检查重复或区间重叠；不得作为新交付。")
+	} else {
+		fmt.Fprintf(out, "duplicate=%t\n", receipt.Duplicate)
+	}
+	fmt.Fprintf(out, "verified=%x\n", receipt.ID)
+	return nil
+}

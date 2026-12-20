@@ -28,3 +28,6 @@
 .DS_Store
 .idea/
 .vscode/
+
+witness
+.splitpad-*

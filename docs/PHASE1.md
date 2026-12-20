@@ -23,12 +23,13 @@ Go 1.26，模块 `github.com/ytdshhxy1215/splitpad`。每个站点只绑定一�
 type Store struct { Path string; Binding [32]byte; Capacity uint64 }
 func (s Store) Create() error
 func (s Store) Used() (uint64,error)
+func (s Store) Status() (used uint64,frozen bool,err error)
 func (s Store) Reserve(n uint64) (offset uint64, err error)
 func (s Store) Observe(offset,n uint64, envelopeHash [32]byte) (duplicate bool,err error)
-// errors.Is: ErrOverlap（不同已认证信封区间重叠），ErrExhausted（容量不足）
+// errors.Is: ErrOverlap（不同已认证信封区间重叠），ErrExhausted（容量不足），ErrFrozen（冲突后停发）
 ```
 
-`Path` 是专用账本目录，父目录预先存在。只有 `Create` 可独占新建；不覆盖旧目录，不以空记录代替丢失的数据库。`Binding` 为本地私有配对绑定值，`Capacity` 为单向半区大小。事务后端 bbolt、跨进程互斥、同步提交、不启用 NoSync。建议独立持久化发送高水位副本，局部回滚/写入中断造成不一致时拒绝消费。`Reserve` 零长度拒绝；`Observe` 仅处理已通过全部验证的入站消息，使用相对半区位置、长度和整封 SHA-256，不向网络公开。相同区间+摘要重复返回 true，不同的重叠返回 ErrOverlap。所有方法失败时结果不得交付使用。
+`Path` 是专用账本目录，父目录预先存在。只有 `Create` 可独占新建；不覆盖旧目录，不以空记录代替丢失的数据库。`Binding` 为本地私有配对绑定值，`Capacity` 为单向半区大小。事务后端 bbolt、跨进程互斥、同步提交、不启用 NoSync。独立持久化发送高水位副本，局部回滚/写入中断造成不一致时拒绝消费。`Reserve` 零长度拒绝；`Observe` 仅处理已通过全部验证的入站消息，使用相对半区位置、长度和整封 SHA-256，不向网络公开。相同区间+摘要重复返回 true，不同的重叠必须先同步保存首次冲突及冻结状态再返回 ErrOverlap。冻结后仍允许历史重读，禁止新分配。所有方法失败时结果不得交付使用。
 
 ### internal/wire
 

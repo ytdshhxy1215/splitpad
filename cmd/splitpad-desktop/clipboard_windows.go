@@ -11,6 +11,7 @@ import (
 	"strings"
 	"unsafe"
 
+	"github.com/ytdshhxy1215/splitpad/internal/desktop"
 	"golang.org/x/sys/windows"
 )
 
@@ -18,6 +19,9 @@ var clipboardKernel32 = windows.NewLazySystemDLL("kernel32.dll")
 
 // validPublicClipboard checks public framing only. It cannot establish origin.
 func validPublicClipboard(value string) bool {
+	if desktop.IsAgeCiphertext(value) {
+		return true
+	}
 	if len(value) == 64 {
 		for i := range len(value) {
 			c := value[i]

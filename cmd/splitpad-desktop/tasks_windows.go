@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -17,6 +18,9 @@ import (
 )
 
 func friendly(err error) string {
+	if errors.Is(err, context.Canceled) {
+		return "已停止生成。请检查输出位置，未完成的物理目录不应作为密码本使用。"
+	}
 	var spent *desktop.SpentError
 	if errors.As(err, &spent) {
 		return fmt.Sprintf("已永久消耗 %d 字节，密文未保存。%s", spent.Bytes, friendly(spent.Cause))
@@ -102,6 +106,10 @@ func (a *app) messageClick(id int) {
 	if id != primary {
 		return
 	}
+	if a.publicMode {
+		a.runAge()
+		return
+	}
 	if a.pendingPair {
 		a.note("这个密码本还没有配对，请先点上方的“继续配对”。", true)
 		return
@@ -128,6 +136,9 @@ func (a *app) messageClick(id int) {
 		return
 	}
 	a.start(operation{"正在核对密码本与文字", func(t [32]byte) outcome {
+		if err := a.checkPractice(p.Home); err != nil {
+			return outcome{err: err}
+		}
 		v, err := desktop.RunText(p, decrypt, msg, t)
 		return outcome{confirm: v.Confirm, token: v.Token, output: v.Output, cost: v.Cost, duplicate: v.Duplicate, err: err}
 	}, func(r outcome) {
@@ -136,8 +147,15 @@ func (a *app) messageClick(id int) {
 		a.public = ""
 		if !decrypt {
 			a.public = r.output
-			a.note(fmt.Sprintf("已加密，消耗 %d 字节。点“复制密文”后，到聊天工具中粘贴发送。", r.cost), false)
+			note := "点“复制密文”后，到聊天工具中粘贴发送。"
+			if a.lesson != nil {
+				note = "请点“复制密文”，再切换练习角色。"
+			}
+			a.note(fmt.Sprintf("已加密，消耗 %d 字节。%s", r.cost, note), false)
 		} else {
+			if a.lesson != nil {
+				a.practiceRead = true
+			}
 			note := "验证通过，原文已显示。看完请点“清空”。"
 			if r.duplicate {
 				note = "这条消息以前解密过。本次没有再次消耗密码本。"
@@ -156,12 +174,17 @@ func (a *app) fileClick(id int) {
 		return
 	case opt:
 		a.stream = !a.stream
+		a.fileDone = false
 		a.put(reportBox, "")
 		a.note("", false)
 		a.layout()
 		return
 	case primary, secondary:
 	default:
+		return
+	}
+	if a.publicMode {
+		a.runAge()
 		return
 	}
 	if a.pendingPair {
@@ -195,6 +218,7 @@ func (a *app) fileClick(id int) {
 		r.Output = a.value(outputEdit)
 	}
 	a.stationAction(r, func(o outcome) {
+		a.fileDone = id == primary
 		a.put(reportBox, o.msg)
 		if action == "seal" {
 			a.note("只把新生成的 .spmsg 文件发给对方。重发时不用再加密。", false)
@@ -207,6 +231,13 @@ func (a *app) fileClick(id int) {
 func (a *app) stationAction(req desktop.Request, apply func(outcome)) {
 	root := a.registry
 	a.start(operation{"正在核对本地文件", func(token [32]byte) outcome {
+		paths := []string{"", req.Input, req.Output}
+		if req.Action == "link" {
+			paths = []string{req.Input}
+		}
+		if err := a.checkPractice(req.Home, paths...); err != nil {
+			return outcome{err: err}
+		}
 		v, err := desktop.Run(root, req, token)
 		return outcome{confirm: v.Confirm, token: v.Token, msg: v.Text, err: err}
 	}, apply}, [32]byte{})
@@ -221,7 +252,11 @@ func (a *app) chooseBook() {
 	if a.profile.Home != "" && !a.mayLeave() {
 		return
 	}
-	path, err := chooseFolder(a.window, "选择已保存配对的密码本文件夹（内有 exchange.spkey）")
+	spec := pickSpec{title: "选择已保存配对的密码本文件夹（内有 exchange.spkey）", folder: true}
+	if a.lesson != nil {
+		spec.start = a.lesson.Home(a.who)
+	}
+	path, err := a.pick(a.window, spec)
 	if err != nil {
 		a.note("无法打开。请选择本机上的密码本文件夹。", true)
 		return
@@ -237,6 +272,9 @@ func (a *app) openBook(p station.Profile) {
 		return
 	}
 	a.start(operation{"正在识别密码本", func(_ [32]byte) outcome {
+		if err := a.checkPractice(p.Home); err != nil {
+			return outcome{err: err}
+		}
 		ids, err := p.VolumeIDs()
 		if err != nil {
 			return outcome{err: errors.New("无法读取密码本列表。请选最初保存的完整文件夹。")}
@@ -305,11 +343,12 @@ func summary(s station.Inspection) string {
 	return fmt.Sprintf("本地检查通过，可发送。\n你的发送额度还剩 %d 字节，已用 %d 字节。\n每次加密至少消耗 256 字节。材料的随机性未经认证。", left, s.Used)
 }
 func (a *app) goSetup(extra bool) {
-	if !a.mayLeave() || !a.leaveLesson() {
+	if !a.mayLeave() {
 		return
 	}
 	a.clearPage()
 	a.page = books
+	a.publicMode = false
 	a.bookPage = newBook
 	if extra {
 		a.role = a.boundRole
@@ -330,9 +369,15 @@ func (a *app) showPairing() {
 	a.bookPage = binding
 	a.pendingPair = true
 	a.public = a.localFP
-	a.put(reportBox, "文件："+filepath.Join(a.profile.VolumeDir(), station.ExchangeName)+"\n本方指纹：\n"+a.localFP)
+	a.put(reportBox, "本方指纹："+a.localFP+"\n文件："+filepath.Join(a.profile.VolumeDir(), station.ExchangeName))
 }
 func (a *app) bookClick(id int) {
+	if a.profile.Home != "" && (id == fingerprint || id == bookLink || id == prevVol || id == nextVol) {
+		if err := a.checkPractice(a.profile.Home); err != nil {
+			a.note(friendly(err), true)
+			return
+		}
+	}
 	switch id {
 	case chooseParent, chooseInput, chooseBundle:
 		a.choose(id)
@@ -351,6 +396,7 @@ func (a *app) bookClick(id int) {
 	case bookAdd:
 		a.goSetup(true)
 	case roleA, roleB:
+		a.note("", false)
 		a.dirty = true
 		a.role = "A"
 		if id == roleB {
@@ -441,8 +487,18 @@ func (a *app) create() {
 		a.note("请选择双方都持有的全新原始文件或完整生成包。没有材料可以先试“新手练习”。", true)
 		return
 	}
+	if strings.HasSuffix(strings.ToLower(strings.TrimRight(a.value(inputEdit), " .")), ".random") {
+		a.note("所选文件由普通随机源生成。请使用另行核验的原始材料或完整的物理生成包。", true)
+		return
+	}
 	if a.role == "" {
 		a.note("请选择角色。两个人需要分别选 A 和 B。", true)
+		return
+	}
+	// The tutorial labels its two accounts A and B. Catch an accidental swap
+	// before this participant permanently registers the only practice pad.
+	if a.lesson != nil && !extra && a.role != []string{"A", "B"}[a.who] {
+		a.note("本轮约定小林选 A、小夏选 B。请核对左下角的当前身份，再选对应角色。", true)
 		return
 	}
 	r := desktop.Request{Action: "init", Home: p.Home, Volume: fmt.Sprint(p.Volume), Input: a.value(inputEdit), Role: a.role}
@@ -459,7 +515,11 @@ func (a *app) create() {
 			return
 		}
 		a.showPairing()
-		a.note("已创建。接下来请双方交换配对文件，并当面核对指纹。", false)
+		if a.lesson != nil {
+			a.note("已创建。配对还没有完成，请按上方的绿色提示继续。", false)
+		} else {
+			a.note("已创建。接下来请双方交换配对文件，并当面核对指纹。", false)
+		}
 	})
 }
 func (a *app) bind() {
@@ -474,6 +534,10 @@ func (a *app) bind() {
 		a.bookPage = overview
 		a.pendingPair = false
 		a.put(reportBox, "配对成功！等对方也完成配对，就可以使用下方的文字或文件工具。\n需要查看剩余用量时，点“刷新检查”。")
-		a.note("完成。把这个密码本文件夹留在本机，下次打开它即可。", false)
+		if a.lesson != nil {
+			a.note(people[a.who]+"已完成配对。请按上方提示继续。", false)
+		} else {
+			a.note("完成。把这个密码本文件夹留在本机，下次打开它即可。", false)
+		}
 	})
 }

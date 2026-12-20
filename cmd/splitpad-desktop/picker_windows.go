@@ -40,7 +40,9 @@ type pickerDialog struct {
 		show                   uintptr
 		_                      [5]uintptr // SetFileTypes through Unadvise
 		setOptions, getOptions uintptr
-		_                      [6]uintptr // SetDefaultFolder through GetFileName
+		_                      uintptr // SetDefaultFolder
+		setFolder              uintptr
+		_                      [4]uintptr // GetFolder through GetFileName
 		setTitle               uintptr
 		_                      [2]uintptr // SetOkButtonLabel, SetFileNameLabel
 		getResult              uintptr
@@ -56,15 +58,39 @@ type pickerItem struct {
 	}
 }
 
-func chooseFile(owner hwnd, title string, save bool) (string, error) {
-	if save {
-		return pickerChoose(owner, title, &pickerCLSIDSave, pickerFOSNoTestFileCreate)
-	}
-	return pickerChoose(owner, title, &pickerCLSIDOpen, pickerFOSFileMustExist)
+type pickSpec struct {
+	title, start string
+	save, folder bool
 }
 
-func chooseFolder(owner hwnd, title string) (string, error) {
-	return pickerChoose(owner, title, &pickerCLSIDOpen, pickerFOSPickFolders|pickerFOSFileMustExist)
+func nativePick(owner hwnd, spec pickSpec) (string, error) {
+	clsid, flags := &pickerCLSIDOpen, uint32(pickerFOSFileMustExist)
+	if spec.save {
+		clsid, flags = &pickerCLSIDSave, pickerFOSNoTestFileCreate
+	} else if spec.folder {
+		flags |= pickerFOSPickFolders
+	}
+	return pickerChoose(owner, spec, clsid, flags)
+}
+
+func startPickerIn(dialog *pickerDialog, path string) error {
+	if !desktop.LocalPath(path) {
+		return fmt.Errorf("无法打开练习目录")
+	}
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	iid := windows.GUID{Data1: 0x43826d1e, Data2: 0xe718, Data3: 0x42ee, Data4: [8]byte{0xbc, 0x55, 0xa1, 0xe2, 0x61, 0xc3, 0x7b, 0xfe}}
+	var item *pickerItem
+	create := windows.NewLazySystemDLL("shell32.dll").NewProc("SHCreateItemFromParsingName")
+	hr, _, _ := create.Call(uintptr(unsafe.Pointer(name)), 0, uintptr(unsafe.Pointer(&iid)), uintptr(unsafe.Pointer(&item)))
+	if err := pickerCheck("SHCreateItemFromParsingName", hr); err != nil {
+		return err
+	}
+	defer syscall.SyscallN(item.vtbl.release, uintptr(unsafe.Pointer(item)))
+	hr, _, _ = syscall.SyscallN(dialog.vtbl.setFolder, uintptr(unsafe.Pointer(dialog)), uintptr(unsafe.Pointer(item)))
+	return pickerCheck("IFileDialog.SetFolder", hr)
 }
 
 func pickerCheck(op string, hr uintptr) error {
@@ -75,8 +101,8 @@ func pickerCheck(op string, hr uintptr) error {
 }
 
 // The UI loop keeps this goroutine on the same OS thread throughout the call.
-func pickerChoose(owner hwnd, title string, clsid *windows.GUID, flags uint32) (string, error) {
-	caption, err := windows.UTF16PtrFromString(title)
+func pickerChoose(owner hwnd, spec pickSpec, clsid *windows.GUID, flags uint32) (string, error) {
+	caption, err := windows.UTF16PtrFromString(spec.title)
 	if err != nil {
 		return "", err
 	}
@@ -114,6 +140,11 @@ func pickerChoose(owner hwnd, title string, clsid *windows.GUID, flags uint32) (
 	runtime.KeepAlive(caption)
 	if err := pickerCheck("IFileDialog.SetTitle", hr); err != nil {
 		return "", err
+	}
+	if spec.start != "" {
+		if err := startPickerIn(dialog, spec.start); err != nil {
+			return "", err
+		}
 	}
 	hr, _, _ = syscall.SyscallN(dialog.vtbl.show, uintptr(unsafe.Pointer(dialog)), uintptr(owner))
 	if uint32(hr) == pickerCancelled {

@@ -3,52 +3,53 @@ package desktop
 import (
 	"crypto/rand"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
 	"github.com/ytdshhxy1215/splitpad/internal/station"
 )
 
-const tutorialPrefix = "splitpad-tutorial-"
-
-var (
-	errTutorialCreate = errors.New("无法创建练习密码本，请检查本机临时目录后重试")
-	errTutorialClosed = errors.New("请先新建练习密码本")
-	errTutorialClean  = errors.New("未能安全清理本次练习的临时数据")
+const (
+	tutorialPrefix   = "splitpad-tutorial-"
+	tutorialShared   = "shared"
+	tutorialMaterial = "synthetic.spad"
 )
 
-// Tutorial is a single two-person exercise. Copies share the same turn and lifetime.
+var (
+	tutorialHomes      = [...]string{"A", "B"}
+	tutorialRegistries = [...]string{"registry-A", "registry-B"}
+	errTutorialCreate  = errors.New("无法创建练习工作区，请检查本机临时目录后重试")
+	errTutorialClosed  = errors.New("请先开始练习")
+	errTutorialClean   = errors.New("未能安全清理本次练习的临时数据")
+	errTutorialChanged = errors.New("练习目录已变更、包含链接或不可用，请检查后重试")
+	errTutorialPath    = errors.New("练习只能使用本人的练习目录和共享目录，配对时可选择对方的配对文件")
+)
+
+// Tutorial owns temporary storage only. Copies share the same lifetime.
+// Role 0 is 小林 (A), role 1 is 小夏 (B).
 type Tutorial struct {
 	session *tutorialSession
 }
 
-type tutorialStep uint8
-
-const (
-	tutorialClosed tutorialStep = iota
-	tutorialPair
-	tutorialSend
-	tutorialReceive
-)
-
 type tutorialSession struct {
-	mu     sync.Mutex
-	step   tutorialStep
-	parent *os.Root
-	dir    string
-	info   os.FileInfo
-
-	sender, receiver station.Profile
-	fpA, fpB         string
+	mu           sync.Mutex
+	closed       bool
+	parent, root *os.Root
+	name         string
+	info         os.FileInfo
+	dirs         map[string]os.FileInfo
+	pins         []*os.Root
 }
 
-// NewTutorial uses 256 KiB of synthetic system randomness (crypto/rand) only.
-// 仅供练习，合成材料不代表正式的物理熵来源。退出练习时须调用 Close。
+// NewTutorial prepares empty homes and registries, and one 256 KiB synthetic
+// practice file. The caller chooses the material and runs normal desktop actions.
 func NewTutorial() (*Tutorial, error) {
-	base, err := filepath.Abs(os.TempDir())
-	if err != nil || !LocalPath(base) {
+	base := filepath.Clean(os.TempDir())
+	if !tutorialBase(base) {
 		return nil, errTutorialCreate
 	}
 	parent, err := os.OpenRoot(base)
@@ -60,134 +61,231 @@ func NewTutorial() (*Tutorial, error) {
 		parent.Close()
 		return nil, errTutorialCreate
 	}
-	s := &tutorialSession{parent: parent, dir: filepath.Join(base, name)}
-	s.info, err = parent.Lstat(name)
-	if err != nil || !s.info.IsDir() || !s.ownsDir() || s.init() != nil {
+	s := &tutorialSession{parent: parent, name: name, dirs: make(map[string]os.FileInfo)}
+	if err := s.init(); err != nil {
 		return nil, errors.Join(errTutorialCreate, s.close())
 	}
-	s.step = tutorialPair
 	return &Tutorial{session: s}, nil
 }
 
+// Do not create a workspace through a redirected temporary directory. On
+// Windows check ancestors too, since a junction can even redirect a local drive.
+func tutorialBase(base string) bool {
+	if !LocalPath(base) {
+		return false
+	}
+	for {
+		info, err := os.Lstat(base)
+		if err != nil || !tutorialDirectory(info) {
+			return false
+		}
+		parent := filepath.Dir(base)
+		if runtime.GOOS != "windows" || parent == base {
+			return true
+		}
+		base = parent
+	}
+}
+
 func (s *tutorialSession) init() error {
-	// Both Init calls copy the same fresh material and generate independent identities.
-	source := filepath.Join(s.dir, "synthetic.spad")
-	pad := make([]byte, 256<<10)
-	defer clear(pad)
-	if _, err := rand.Read(pad); err != nil {
-		return err
-	}
-	if err := station.Publish(source, pad); err != nil {
-		return err
-	}
-	s.sender = station.Profile{Home: filepath.Join(s.dir, "A"), Registry: filepath.Join(s.dir, "registry-A")}
-	s.receiver = station.Profile{Home: filepath.Join(s.dir, "B"), Registry: filepath.Join(s.dir, "registry-B")}
 	var err error
-	if s.fpA, err = s.sender.Init('A', source); err != nil {
+	s.info, err = s.parent.Lstat(s.name)
+	if err != nil || !tutorialDirectory(s.info) {
+		return errTutorialCreate
+	}
+	s.root, err = s.parent.OpenRoot(s.name)
+	if err != nil {
 		return err
 	}
-	if s.fpB, err = s.receiver.Init('B', source); err != nil {
+	original, err := s.root.Lstat(".")
+	if err != nil || !os.SameFile(s.info, original) {
+		return errTutorialCreate
+	}
+	for _, name := range []string{
+		tutorialHomes[0], tutorialHomes[1], tutorialRegistries[0], tutorialRegistries[1], tutorialShared,
+	} {
+		if err := s.root.Mkdir(name, 0700); err != nil {
+			return err
+		}
+		info, err := s.root.Lstat(name)
+		if err != nil || !tutorialDirectory(info) {
+			s.root.Remove(name) // No files have been written here yet.
+			return errTutorialCreate
+		}
+		s.dirs[name] = info
+		// Prevent Unix inode reuse. Windows Lstat on an os.Root captures the
+		// file ID immediately, and open child handles block ancestor renames.
+		if runtime.GOOS != "windows" {
+			pin, err := s.root.OpenRoot(name)
+			if err != nil {
+				return err
+			}
+			s.pins = append(s.pins, pin)
+		}
+	}
+	if !s.intact() {
+		return errTutorialChanged
+	}
+	data := make([]byte, 256<<10)
+	defer clear(data)
+	if _, err := rand.Read(data); err != nil {
 		return err
 	}
-	return os.Remove(source)
+	f, err := s.root.OpenFile(filepath.Join(tutorialShared, tutorialMaterial), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return errors.Join(err, f.Close())
 }
 
-// Station uses absolute paths. Check that they still lead to our private directory
-// before each step, even if the system temporary directory has been redirected.
-func (s *tutorialSession) ownsDir() bool {
-	current, err := os.Lstat(s.dir)
-	return err == nil && current.IsDir() && os.SameFile(s.info, current)
+// Desktop actions use absolute paths. Also verify that the visible path still
+// reaches the directory held by the original temporary-directory handle.
+func (s *tutorialSession) intact() bool {
+	current, err := os.Lstat(s.root.Name())
+	return err == nil && tutorialDirectory(current) && os.SameFile(s.info, current) && s.ownsDirs(false)
 }
 
-func (t *Tutorial) lock() (*tutorialSession, error) {
+// Check all five identities before removing anything. A retry may find some
+// directories already removed by the previous attempt.
+func (s *tutorialSession) ownsDirs(cleaning bool) bool {
+	for name, original := range s.dirs {
+		current, err := s.root.Lstat(name)
+		if cleaning && errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || !tutorialDirectory(current) || !os.SameFile(original, current) {
+			return false
+		}
+	}
+	return true
+}
+
+func (t *Tutorial) path(name string) string {
 	if t == nil || t.session == nil {
-		return nil, errTutorialClosed
+		return ""
 	}
 	s := t.session
 	s.mu.Lock()
-	if s.step == tutorialClosed {
-		s.mu.Unlock()
-		return nil, errTutorialClosed
+	defer s.mu.Unlock()
+	if s.closed {
+		return ""
 	}
-	if !s.ownsDir() {
-		s.mu.Unlock()
-		return nil, errors.New("练习目录已变更或不可用，请重新开始练习")
-	}
-	return s, nil
+	return filepath.Join(s.root.Name(), name)
 }
 
-// Pair simulates exchanging both records and checking both fingerprints in person.
-func (t *Tutorial) Pair() error {
-	s, err := t.lock()
-	if err != nil {
-		return err
+// Home is the parent in which this person may create named books.
+func (t *Tutorial) Home(who int) string {
+	if who < 0 || who >= len(tutorialHomes) {
+		return ""
 	}
+	return t.path(tutorialHomes[who])
+}
+
+// Registry is this person's private ledger root, separate from selectable paths.
+func (t *Tutorial) Registry(who int) string {
+	if who < 0 || who >= len(tutorialRegistries) {
+		return ""
+	}
+	return t.path(tutorialRegistries[who])
+}
+
+// Shared holds files that both participants can select.
+func (t *Tutorial) Shared() string { return t.path(tutorialShared) }
+
+// Material returns the synthetic input file for manual selection.
+func (t *Tutorial) Material() string { return t.path(filepath.Join(tutorialShared, tutorialMaterial)) }
+
+// Check is a preflight for every preview and commit. Only paths[0] can be a
+// peer exchange input. Pass "" in that slot for every action except link.
+// Serialize actions with Close and keep the tree private throughout the action:
+// the caller reopens paths after Check returns.
+func (t *Tutorial) Check(who int, home string, paths ...string) error {
+	if t == nil || t.session == nil {
+		return errTutorialClosed
+	}
+	s := t.session
+	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.step != tutorialPair {
-		return errors.New("双方已完成线下交换")
+	if s.closed {
+		return errTutorialClosed
 	}
-	a, b := s.sender, s.receiver
-	if a.Link(filepath.Join(b.Home, station.ExchangeName), s.fpB) != nil ||
-		b.Link(filepath.Join(a.Home, station.ExchangeName), s.fpA) != nil {
-		// Link may already have claimed one side. Never retry a partial pair.
-		return errors.Join(errors.New("线下交换失败，请重新开始练习"), s.close())
+	if who < 0 || who >= len(tutorialHomes) {
+		return errors.New("请选择小林或小夏")
 	}
-	s.step = tutorialSend
+	if !s.intact() {
+		return errTutorialChanged
+	}
+	own := filepath.Join(s.root.Name(), tutorialHomes[who])
+	peer := filepath.Join(s.root.Name(), tutorialHomes[1-who])
+	shared := filepath.Join(s.root.Name(), tutorialShared)
+	var exchange string
+	if home != "" && !tutorialBelow(own, home) {
+		return errTutorialPath
+	}
+	for i, path := range paths {
+		if path == "" || tutorialBelow(own, path) || tutorialBelow(shared, path) {
+			continue
+		}
+		if i != 0 || filepath.Base(path) != station.ExchangeName || !tutorialBelow(peer, path) {
+			return errTutorialPath
+		}
+		exchange = path
+	}
+	// Include implicit inputs (volumes, keys, bundles and ledger files), even
+	// when the only explicit argument is a book directory or a new output.
+	if err := s.checkTree(false); err != nil {
+		return errTutorialChanged
+	}
+	if home != "" {
+		info, err := os.Lstat(home)
+		if !errors.Is(err, os.ErrNotExist) && (err != nil || !tutorialDirectory(info)) {
+			return errTutorialPath
+		}
+	}
+	if exchange != "" {
+		info, err := os.Lstat(exchange)
+		if err != nil || !info.Mode().IsRegular() {
+			return errTutorialPath
+		}
+	}
 	return nil
 }
 
-// Encrypt sends as A first, then as the last successful recipient.
-func (t *Tutorial) Encrypt(plain string) (cipher string, cost uint64, err error) {
-	r, err := t.text(false, plain)
-	return r.Output, r.Cost, err
+// Require a real component boundary and reject traversal before cleaning. A
+// Windows trailing dot/space can turn a seemingly ordinary component into '..'.
+func tutorialBelow(dir, path string) bool {
+	path = filepath.FromSlash(path)
+	rel, ok := strings.CutPrefix(path, dir+string(filepath.Separator))
+	if !ok || !LocalPath(path) || filepath.Clean(path) != path || !filepath.IsLocal(rel) {
+		return false
+	}
+	for part := range strings.SplitSeq(rel, string(filepath.Separator)) {
+		if strings.TrimRight(part, " .") != part {
+			return false
+		}
+	}
+	return true
 }
 
-// Decrypt accepts edited input. A failed attempt leaves the same recipient ready.
-func (t *Tutorial) Decrypt(cipher string) (plain string, duplicate bool, err error) {
-	r, err := t.text(true, cipher)
-	return r.Output, r.Duplicate, err
+func (s *tutorialSession) checkTree(cleaning bool) error {
+	return fs.WalkDir(s.root.FS(), ".", func(path string, _ fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if path == "." {
+			return nil
+		}
+		info, err := s.root.Lstat(path)
+		if err != nil || !s.safeEntry(path, info, cleaning) {
+			return errTutorialChanged
+		}
+		return nil
+	})
 }
 
-func (t *Tutorial) text(decrypt bool, input string) (TextResult, error) {
-	s, err := t.lock()
-	if err != nil {
-		return TextResult{}, err
-	}
-	defer s.mu.Unlock()
-	if s.step == tutorialPair {
-		return TextResult{}, errors.New("请先完成线下交换")
-	}
-	if decrypt && s.step != tutorialReceive {
-		return TextResult{}, errors.New("请先加密一条练习消息")
-	}
-	if !decrypt && s.step != tutorialSend {
-		return TextResult{}, errors.New("请先切换到对方并解密这条消息")
-	}
-	p := s.sender
-	failure := errors.New("加密失败，请检查文字或缩短内容后重试")
-	if decrypt {
-		p = s.receiver
-		failure = errors.New("解密失败，请核对练习密文后重试")
-	}
-	// Only this exercise's private profiles can reach the automatic confirmation.
-	preview, err := RunText(p, decrypt, input, [32]byte{})
-	if err != nil || preview.Confirm == "" || preview.Token == [32]byte{} {
-		return TextResult{}, failure
-	}
-	r, err := RunText(p, decrypt, input, preview.Token)
-	if err != nil || r.Confirm != "" {
-		return TextResult{Cost: r.Cost}, failure
-	}
-	if decrypt {
-		s.sender, s.receiver = s.receiver, s.sender
-		s.step = tutorialSend
-	} else {
-		s.step = tutorialReceive
-	}
-	return r, nil
-}
-
-// Close stops the exercise. A failed removal can be retried without reactivating it.
+// Close disables all copies immediately. After a failed removal, callers may
+// retry cleanup without reactivating the exercise.
 func (t *Tutorial) Close() error {
 	if t == nil || t.session == nil {
 		return nil
@@ -199,34 +297,58 @@ func (t *Tutorial) Close() error {
 }
 
 func (s *tutorialSession) close() error {
-	s.step = tutorialClosed
+	s.closed = true
 	if s.parent == nil {
 		return nil
 	}
-	name := filepath.Base(s.dir)
-	if !filepath.IsAbs(s.dir) || s.dir != filepath.Join(s.parent.Name(), name) ||
-		!strings.HasPrefix(name, tutorialPrefix) || name == tutorialPrefix {
+	if !strings.HasPrefix(s.name, tutorialPrefix) || s.name == tutorialPrefix || filepath.Base(s.name) != s.name {
 		return errTutorialClean
 	}
-	// Anchor removal to the original parent and verify the exact directory identity.
-	// If the initial stat failed, nothing was written: only remove an empty directory.
-	current, err := s.parent.Lstat(name)
+	current, err := s.parent.Lstat(s.name)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
-		// Already removed.
-	case err != nil || !current.IsDir():
+		// A renamed workspace can still contain private data. Allow retry
+		// after restoring the original name, without searching for it.
+		if s.root != nil {
+			entries, e := fs.ReadDir(s.root.FS(), ".")
+			if len(entries) != 0 || (e != nil && !errors.Is(e, os.ErrNotExist)) {
+				return errTutorialClean
+			}
+		}
+	case err != nil || !tutorialDirectory(current):
 		return errTutorialClean
-	case s.info == nil:
-		err = s.parent.Remove(name)
-	case name != s.info.Name() || !os.SameFile(s.info, current):
+	case s.info == nil || s.root == nil:
+		err = s.parent.Remove(s.name) // Initialization stopped before creating any children.
+	case !os.SameFile(s.info, current):
 		return errTutorialClean
 	default:
-		err = s.parent.RemoveAll(name)
+		// Remove only the original subtrees, relative to the pinned root.
+		// Root.RemoveAll unlinks links but can cross Unix mount points.
+		if !s.ownsDirs(true) || (runtime.GOOS != "windows" && s.checkTree(true) != nil) {
+			return errTutorialClean
+		}
+		for name, original := range s.dirs {
+			info, e := s.root.Lstat(name)
+			if errors.Is(e, os.ErrNotExist) {
+				continue
+			}
+			if e != nil || !tutorialDirectory(info) || !os.SameFile(original, info) || s.root.RemoveAll(name) != nil {
+				return errTutorialClean
+			}
+		}
+		err = s.parent.Remove(s.name)
 	}
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return errTutorialClean
 	}
-	err = s.parent.Close()
+	err = nil
+	for _, pin := range s.pins {
+		err = errors.Join(err, pin.Close())
+	}
+	if s.root != nil {
+		err = errors.Join(err, s.root.Close())
+	}
+	err = errors.Join(err, s.parent.Close())
 	s.parent = nil
 	if err != nil {
 		return errTutorialClean

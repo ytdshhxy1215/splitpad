@@ -1,0 +1,30 @@
+# Build products and local-only experiment data
+/bin/
+/dist/
+/tmp/
+/.work/
+/splitpad
+*.exe
+*.test
+*.out
+*.prof
+# Never publish a participant profile, exchange file, pad, DB, or envelope.
+*.spkey
+*.spad
+*.spmsg
+*.db
+*.db-*
+*.key
+*.pem
+*.bin
+*.pad
+*.otp
+*.secret
+*.sqlite*
+*.log
+*.bolt
+*.local
+.env*
+.DS_Store
+.idea/
+.vscode/

@@ -1,0 +1,57 @@
+# 第一阶段施工与验收
+
+## 批次边界
+
+本阶段先交付一个双人、小文件、完全离线的纵向切片。第一批 `batch/01-offline` 完成后，可在本地用两个临时站点从头跑通。后续工作独立建批，不以本批测试代替。
+
+| 批次 | 交付物 | 放行门槛 |
+| --- | --- | --- |
+| 01 当前 | 导入随机材料、双端配对、原子分配、固定信封、文件 CLI、演示、独立测试 | 下列全部必测项；测试与工程审查同时通过后才能合并 |
+| 02 | 真实物理熵适配、来源履历、健康状态和失败策略、分卷 | 在有证据的设备上做资格和吞吐验证；不合格时只允许导入/演示 |
+| 03 | 有界流式大文件、应用插件接口、更多状态评估 | 截断/乱序/资源约束检查，发布兼容格式或显式升版 |
+| 发布前 | 组合安全论证、独立密码学审查、故障模型验证、跨平台实机与数据恢复演练 | 不具备证据不得宣称可用于真实敏感通信 |
+
+文档基线先入 main。后续每批在单独分支施工；内核、信封、CLI 分工，另设独立测试和只读工程审查。先冻结候选代码，再跑测试、审查最终变更、修复并复核。未通过不得合并。合并记录包括对象、命令、结果、未覆盖项；不提交任何真实密钥、交换件、测试输出或个人路径。GitHub 只发布通过关卡的版本，默认无发布二进制。
+
+## 批次 01 接口约定
+
+Go 1.26，模块 `github.com/ytdshhxy1215/splitpad`。每个站点只绑定一个对方和一卷。材料按 `io.ReaderAt` 读取，原文件可以大于内存；当前单封最多 8 MiB，拒绝把未认证内容写入输出。`init` 导入外部材料并生成本站点身份和机密交换件，`link` 当面固定对方，`status` 查看发送容量与边界，`seal` / `open` 操作文件，`demo` 在临时目录内模拟双方。新输出只允许写到尚不存在的路径，出错不覆盖既有文件。没有在线服务或 telemetry。
+
+### internal/ledger
+
+```go
+type Store struct { Path string; Binding [32]byte; Capacity uint64 }
+func (s Store) Create() error
+func (s Store) Used() (uint64,error)
+func (s Store) Reserve(n uint64) (offset uint64, err error)
+func (s Store) Observe(offset,n uint64, envelopeHash [32]byte) (duplicate bool,err error)
+// errors.Is: ErrOverlap（不同已认证信封区间重叠），ErrExhausted（容量不足）
+```
+
+`Path` 是专用账本目录，父目录预先存在。只有 `Create` 可独占新建；不覆盖旧目录，不以空记录代替丢失的数据库。`Binding` 为本地私有配对绑定值，`Capacity` 为单向半区大小。事务后端 bbolt、跨进程互斥、同步提交、不启用 NoSync。建议独立持久化发送高水位副本，局部回滚/写入中断造成不一致时拒绝消费。`Reserve` 零长度拒绝；`Observe` 仅处理已通过全部验证的入站消息，使用相对半区位置、长度和整封 SHA-256，不向网络公开。相同区间+摘要重复返回 true，不同的重叠返回 ErrOverlap。所有方法失败时结果不得交付使用。
+
+### internal/wire
+
+```go
+type Endpoint struct {
+    BookID [16]byte; Role byte; Capacity uint64
+    Self ed25519.PrivateKey; Peer ed25519.PublicKey
+    SendKey, ReceiveKey [32]byte
+}
+type Message struct { Offset, Length uint64; ID [16]byte; Data []byte }
+const MaxContent = 8 << 20
+// 另导出 MaxEnvelope 供上层限量读取。
+func Cost(contentLen int) (uint64,error)
+func (e Endpoint) Seal(pad io.ReaderAt, offset uint64, content []byte) ([]byte,error)
+func (e Endpoint) Open(pad io.ReaderAt, envelope []byte) (Message,error)
+```
+
+角色 ASCII `A` 或 `B`，`Capacity` 为 H。`BookID` 取 A 提供的独立随机 ID。所有整数无符号大端，初版格式实验性且禁止静默兼容。公开头 `SP01`(4) || `0x01`(套件) || nonce(24)，整体作为 AAD；后接 XChaCha20-Poly1305 密文与 16 字节 tag。外层认证的内部元数据 `meta = BookID(16) || senderRole(1) || offset(8) || cost(8) || randomMessageID(16)`，紧接恰好 cost 字节 OTP 结果。OTP 输入 `uint32(len(data)) || data || Ed25519签名(64) || 零填充` 到 256 字节的最小整倍数。签名输入 `ASCII("splitpad/SP01/1") || meta || 发送方公钥(32) || 接收方公钥(32) || uint32(len(data)) || data`。随机 nonce 和 ID 来自 `crypto/rand`，固定开销 `29+49+16=94`。拒绝非规范长度/填充、方向/签名/材料错误和未知版本。只用标准库和 x/crypto 的成熟原语。
+
+## 本批必测
+
+- [ ] 独占创建，重复创建/缺失/错误绑定拒绝；并发分配唯一、持久化、边界与溢出；分配后失败不回收。
+- [ ] 双向半区、空消息、填充分界、上限、错误密钥/材料/签名/信封拒绝；失败不交付内容。
+- [ ] 双端独立配对，错误角色或材料拒绝；重复登记保护；乱序和重复打开；不同有效信封的重叠报告；无账本不得继续发送。
+- [ ] `go test ./...`、`go vet ./...`、`go mod verify`、`gofmt`、CLI 冒烟验证、检查公开文件清单。实机不可用时区分交叉编译与实机运行，race 由支持的平台执行。
+- [ ] 测试与审查子智能体对同一最终代码无阻塞意见。当前安全范围是功能正确性和防误用工程，不等于正式密码学审计。

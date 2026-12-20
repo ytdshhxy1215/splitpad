@@ -3,6 +3,7 @@ package station
 import (
 	"crypto/ed25519"
 	"errors"
+	"os"
 	"path/filepath"
 )
 
@@ -35,4 +36,30 @@ func (p Profile) LocalFingerprint() (string, error) {
 		}
 	}
 	return fingerprint(self.public), nil
+}
+
+// PairingState distinguishes an unpaired volume from a damaged/partial
+// pairing gate. Never invite a user to bind again over uncertain state.
+func (p Profile) PairingState() (role byte, pending bool, err error) {
+	if _, err = p.LocalFingerprint(); err != nil {
+		return 0, false, err
+	}
+	raw, err := readExact(filepath.Join(p.VolumeDir(), ExchangeName), exchangeSize)
+	if err != nil {
+		return 0, false, err
+	}
+	defer clear(raw)
+	e, err := parseExchange(raw)
+	if err != nil {
+		return 0, false, err
+	}
+	if _, err = os.Lstat(filepath.Dir(p.linkedPath())); errors.Is(err, os.ErrNotExist) {
+		return e.role, true, nil
+	} else if err != nil {
+		return 0, false, err
+	}
+	if _, err = p.paired(); err != nil {
+		return 0, false, errors.New("incomplete or invalid pairing; preserve the original records")
+	}
+	return e.role, false, nil
 }

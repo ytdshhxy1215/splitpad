@@ -155,6 +155,21 @@ func (l *lazyPad) close() {
 	}
 }
 
+// RegisteredError means verification and receive accounting have succeeded,
+// but the caller has not received a published file. Retrying is safe.
+type RegisteredError struct{ Cause error }
+
+func (e *RegisteredError) Error() string {
+	return "receipt already registered; no plaintext published: " + e.Cause.Error()
+}
+func (e *RegisteredError) Unwrap() error { return e.Cause }
+func publishFailure(err error, r Receipt) error {
+	if r.Checked {
+		return &RegisteredError{Cause: err}
+	}
+	return err
+}
+
 // OpenFile dispatches by authenticated format, never by a filename extension.
 // Unknown formats and failures do not fall back to other suites or volumes.
 func (p Profile) OpenFile(source, dest string, historyOnly bool) (Receipt, error) {
@@ -182,7 +197,7 @@ func (p Profile) OpenFile(source, dest string, historyOnly bool) (Receipt, error
 		}
 		defer clear(receipt.Data)
 		if err := Publish(dest, receipt.Data); err != nil {
-			return Receipt{}, err
+			return Receipt{}, publishFailure(err, receipt)
 		}
 		receipt.Data = nil
 		return receipt, nil
@@ -260,7 +275,7 @@ func (p Profile) openLarge(f *os.File, dest string, historyOnly bool) (Receipt, 
 		return nil
 	})
 	if err != nil {
-		return Receipt{}, err
+		return Receipt{}, publishFailure(err, receipt)
 	}
 	return receipt, nil
 }
